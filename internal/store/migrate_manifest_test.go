@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/kanatabi/lumen/internal/role"
+	"github.com/kanatabi/lumen/internal/scopes"
 )
 
 func TestEveryMigrationIsClassified(t *testing.T) {
@@ -147,4 +148,102 @@ func TestTaskMigrationBoundary(t *testing.T) {
 	if strings.Contains(sqlCode(string(cmsBody)), "INTO scopes") {
 		t.Fatal("0018_tasks_cms.sql writes the admin-owned scopes catalog")
 	}
+}
+
+// TestFinanceMigrationBoundary pins the finance schema's exact role
+// ownership (M0, owner decisions 2026-11-29):
+//   - 0019 seeds the scope catalog and is admin-only;
+//   - 0020 creates the finance tables and is cms-only;
+//   - the cms subset carries no users FK and no scope-catalog write;
+//   - the code's seeded scope list and the migration never drift.
+func TestFinanceMigrationBoundary(t *testing.T) {
+	admin := migrationRoles["0019_finance_scope.sql"]
+	if !admin.Has(role.PlaneAdmin) || admin.Has(role.PlaneCMS) {
+		t.Fatalf("0019_finance_scope.sql MUST be admin-only, got %v", admin)
+	}
+	cms := migrationRoles["0020_finance_cms.sql"]
+	if !cms.Has(role.PlaneCMS) || cms.Has(role.PlaneAdmin) {
+		t.Fatalf("0020_finance_cms.sql MUST be cms-only, got %v", cms)
+	}
+
+	scopeBody, err := migrationsFS.ReadFile("migrations/0019_finance_scope.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	scopeCode := sqlCode(string(scopeBody))
+	if strings.Contains(scopeCode, "CREATE TABLE finance_") {
+		t.Fatal("0019 must only seed the catalog; finance tables belong to the cms file")
+	}
+	for _, scope := range []string{
+		scopes.FinanceRead, scopes.FinanceWorkspaceRead, scopes.FinancePlanRead,
+		scopes.FinanceExpenseRead, scopes.FinanceAnalysisRead,
+		scopes.FinanceContributionRead, scopes.FinancePlanWrite,
+		scopes.FinanceBudgetWrite, scopes.FinanceExpenseWrite,
+		scopes.FinanceContributionWrite, scopes.FinanceWorkspaceManage,
+	} {
+		if !strings.Contains(scopeCode, "'"+scope+"'") {
+			t.Fatalf("0019 does not seed %s", scope)
+		}
+		seedFound := false
+		for _, s := range scopes.Seed {
+			if s.Scope == scope {
+				seedFound = true
+				break
+			}
+		}
+		if !seedFound {
+			t.Fatalf("scopes.Seed does not carry %s — the code and the catalog drift", scope)
+		}
+	}
+
+	cmsBody, err := migrationsFS.ReadFile("migrations/0020_finance_cms.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmsCode := sqlCode(string(cmsBody))
+	for _, table := range []string{
+		"finance_workspaces", "finance_workspace_members",
+		"finance_workspace_invites", "finance_accounts", "finance_plans",
+		"finance_plan_periods", "finance_categories", "finance_budget_lines",
+		"finance_expenses", "finance_expense_items", "finance_ledger_entries",
+		"finance_plan_links", "finance_contributions",
+	} {
+		if !strings.Contains(cmsCode, "CREATE TABLE "+table+" ") {
+			t.Fatalf("0020 does not create %s", table)
+		}
+	}
+	for _, forbidden := range []string{"REFERENCES users", "INTO users", "INTO scopes"} {
+		if strings.Contains(cmsCode, forbidden) {
+			t.Fatalf("0020_finance_cms.sql crosses the plane boundary: %q", forbidden)
+		}
+	}
+	// The optimistic-concurrency contract is schema, not folklore: each
+	// mutable aggregate must carry the version column. A substring count
+	// would let one table's column mask another's absence, so inspect the
+	// table's own DDL block.
+	for _, table := range []string{
+		"finance_workspaces", "finance_accounts", "finance_plans",
+		"finance_plan_periods", "finance_categories", "finance_budget_lines",
+		"finance_expenses", "finance_plan_links",
+	} {
+		if !strings.Contains(tableDDL(cmsCode, table), "version INTEGER NOT NULL DEFAULT 1") {
+			t.Fatalf("%s does not carry the optimistic version column — the If-Match contract would fail", table)
+		}
+	}
+}
+
+// tableDDL returns the executed CREATE TABLE block for one table, so an
+// assertion cannot be satisfied by a neighbouring table's column.
+func tableDDL(code, table string) string {
+	marker := "CREATE TABLE " + table + " ("
+	start := strings.Index(code, marker)
+	if start < 0 {
+		return ""
+	}
+	rest := code[start+len(marker):]
+	end := strings.Index(rest, "\n);")
+	if end < 0 {
+		return rest
+	}
+	return rest[:end]
 }

@@ -151,6 +151,18 @@ func TestMigrateForRole_FreshDatabases(t *testing.T) {
 		if hasTable(t, pool, "notifications") {
 			t.Fatal("cms database grew the admin-owned notifications table")
 		}
+		// finance (2026-11-29): the whole app schema rides 0020 in this DB.
+		for _, want := range []string{
+			"finance_workspaces", "finance_workspace_members",
+			"finance_workspace_invites", "finance_accounts", "finance_plans",
+			"finance_plan_periods", "finance_categories", "finance_budget_lines",
+			"finance_expenses", "finance_expense_items", "finance_ledger_entries",
+			"finance_plan_links", "finance_contributions",
+		} {
+			if !hasTable(t, pool, want) {
+				t.Fatalf("cms database missing the finance table %s (0020_finance_cms.sql)", want)
+			}
+		}
 	})
 
 	t.Run("admin subset yields credentials only", func(t *testing.T) {
@@ -177,6 +189,21 @@ func TestMigrateForRole_FreshDatabases(t *testing.T) {
 		} {
 			if !hasTable(t, adminPool, want) {
 				t.Fatalf("admin database missing %s", want)
+			}
+		}
+		// finance (2026-11-29): the catalog seed is admin-only; the app
+		// schema is cms-only. Admin holds the scopes, never the tables.
+		var scopesSeeded int
+		if err := adminPool.QueryRow(ctx,
+			`SELECT count(*) FROM scopes WHERE scope LIKE 'finance:%'`).Scan(&scopesSeeded); err != nil {
+			t.Fatal(err)
+		}
+		if scopesSeeded != 11 {
+			t.Fatalf("admin catalog carries %d finance scopes, want 11", scopesSeeded)
+		}
+		for _, forbidden := range []string{"finance_workspaces", "finance_expenses", "finance_ledger_entries"} {
+			if hasTable(t, adminPool, forbidden) {
+				t.Fatalf("admin database grew the cms-owned finance table %s", forbidden)
 			}
 		}
 	})

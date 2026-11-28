@@ -3,12 +3,12 @@ package scopes
 import "testing"
 
 func TestValid(t *testing.T) {
-	for _, s := range []string{"content:manage", "budget:read", "secrets:admin", "a:b"} {
+	for _, s := range []string{"content:manage", "budget:read", "secrets:admin", "a:b", "finance:plan.read", "finance:workspace.manage", "finance:expense.write"} {
 		if !Valid(s) {
 			t.Fatalf("Valid(%q) = false, want true", s)
 		}
 	}
-	for _, s := range []string{"", "content", "content:", ":manage", "Content:Manage", "content:manage:extra", "content manage", "content:manage1"} {
+	for _, s := range []string{"", "content", "content:", ":manage", "Content:Manage", "content:manage:extra", "content manage", "content:manage1", "finance:plan.", "finance:.read", "finance:plan..read", "finance:plan read"} {
 		if Valid(s) {
 			t.Fatalf("Valid(%q) = true, want false", s)
 		}

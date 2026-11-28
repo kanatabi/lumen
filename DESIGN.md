@@ -531,6 +531,22 @@ leave (409), and deleting a user promotes the earliest remaining member —
 or soft-deletes a memberless project — through the lazy repair above (the
 legacy `role=all` dev plane keeps the in-process hook).
 
+**The finance application (M0, 2026-11-29).** Finance is the second native
+application and follows the tasks plane rule: `internal/finance` mounts at
+`/admin/finance/v1` on the CMS plane, its tables live in each env's DB
+(`0020_finance_cms.sql`), and the admin plane owns only the scope catalog
+(`0019_finance_scope.sql`) + identity. The schema has **no users FKs**:
+workspace members, invites, expenses and ledger rows carry bare UUIDs,
+hydrated through `LUMEN_IDENTITY_TOKEN`. Eleven scopes: `finance:read` is
+the broad read (implying the five granular reads), writes are granular only
+(`plan|budget|expense|contribution` + `workspace.manage`); ANY of them opens
+the versioned API root, finer gates land per route. Money is BIGINT minor
+units, assets positive/liabilities negative, and
+`finance_accounts.balance_minor` is a maintained Postgres projection updated
+in the ledger transaction — no Redis, no in-process finance cache, no new
+DSN. Workspaces/plans/budgets/ledger/expenses/contributions/analysis land in
+M1–M6; M0 ships the migrations, module skeleton and wire root.
+
 **Notifications are estate-generic (2026-11-27).** One row per user: a
 plain-text title, a SANITIZED inline-HTML body (sanitized on write, and
 again by the portal on render), a JSONB payload whose `url`, when
@@ -654,9 +670,10 @@ users/session-lineage migrations (0002/0007 — the users block was cut out
 of 0001, which is now cms-classified). No content routes, no queue, no
 Meilisearch dial, no `/api` reads.
 
-**ROLE cms** (`lumen-staging`/`lumen-production`) — the CONTENT PLANE:
+**ROLE cms** (`lumen-staging`/`lumen-production`) — the CONTENT + APP PLANE:
 §1 `/api/*`, the admin content desks (posts/photos/tags/collections/media),
-the index worker; `cmd/seed` targets it. Authz: every desk request's
+the native applications (tasks, finance), the index worker; `cmd/seed`
+targets it. Authz: every desk request's
 bearer is INTROSPECTED at the admin plane's verify door
 (`internal/authz`, `LUMEN_ADMIN_URL`), cached 30 s keyed by token hash —
 **revocation propagates ≤30 s** at the desk edge (TTL semantics stay §8).

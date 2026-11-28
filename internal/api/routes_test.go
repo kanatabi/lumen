@@ -19,6 +19,7 @@ import (
 	"github.com/kanatabi/lumen/internal/api/admin"
 	"github.com/kanatabi/lumen/internal/api/public"
 	"github.com/kanatabi/lumen/internal/bao"
+	"github.com/kanatabi/lumen/internal/finance"
 	"github.com/kanatabi/lumen/internal/notifications"
 	"github.com/kanatabi/lumen/internal/role"
 	"github.com/kanatabi/lumen/internal/service"
@@ -49,6 +50,9 @@ func builtRoutes(t *testing.T, planes role.Planes, withBao bool) []string {
 	// tasks (M2.B) serve on the cms plane; registration only — the empty
 	// service touches no state until a request is served.
 	adm.EnableTasks(tasks.NewService(nil, nil, nil))
+	// finance (M0) is also cms-only; its empty service answers metadata
+	// without a database.
+	adm.EnableFinance(finance.NewService(nil, nil))
 	if planes.Has(role.PlaneAdmin) {
 		// The matrix carries the notification rows on the admin plane (and
 		// therefore legacy "all"). The walk must build the CONFIGURED

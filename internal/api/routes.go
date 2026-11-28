@@ -117,6 +117,12 @@ var Matrix = []MatrixRow{
 	{"DELETE", "/admin/tasks/{id}/comments/{cid}", false, true},
 	{"GET", "/admin/task-stats", false, true},
 
+	// finance (2026-11-29): the second lumen-native application, also on the
+	// CMS plane because its tables live in the env's DB. ANY finance scope
+	// opens the versioned API root; finer gates land per route. The admin
+	// plane holds the scope catalog and identity, never the app data.
+	{"GET", "/admin/finance/v1", false, true},
+
 	// ---- CONTENT PLANE (cms only): the §1 reads ----
 	{"GET", "/api/posts", false, true},
 	{"GET", "/api/posts/{slug}", false, true},

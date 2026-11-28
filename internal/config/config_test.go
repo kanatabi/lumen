@@ -183,6 +183,26 @@ func TestCMSPlaneDoesNotReadSessionSecret(t *testing.T) {
 	}
 }
 
+// TestCMSPlaneRefusesMissingIdentityToken pins the fail-closed config the
+// finance/tasks apps depend on: a cms process without the identity door
+// cannot resolve people, so ValidateServer refuses to start. The
+// composition root's finance-off branch is defense in depth, not the gate.
+func TestCMSPlaneRefusesMissingIdentityToken(t *testing.T) {
+	t.Setenv("LUMEN_ROLE", "cms")
+	t.Setenv("LUMEN_DB_URL", "postgres://env/db")
+	t.Setenv("LUMEN_CONFIG", "")
+	t.Setenv("LUMEN_ADMIN_URL", "http://lumen-admin:8080")
+	t.Setenv("LUMEN_ENV", "staging")
+	t.Setenv("LUMEN_IDENTITY_TOKEN", "")
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ValidateServer(); err == nil {
+		t.Fatal("cms without LUMEN_IDENTITY_TOKEN must refuse to serve (app identity door)")
+	}
+}
+
 func TestAdminPlaneDoesNotReadMediaOrMeili(t *testing.T) {
 	t.Setenv("LUMEN_ROLE", "admin")
 	t.Setenv("LUMEN_DB_URL", "postgres://env/db")

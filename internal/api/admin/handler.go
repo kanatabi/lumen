@@ -47,6 +47,11 @@ type Handler struct {
 	// plane never enables it (2026-11-29 app-plane ruling).
 	tasks tasksService
 
+	// finance is the second lumen-native application (2026-11-29). It also
+	// mounts on the CMS plane only: its tables live in the env's DB, and
+	// the admin plane owns identity + the scope catalog, not app data.
+	finance financeService
+
 	// identityToken enables the internal identity door the app planes use
 	// to resolve usernames/display names (and exact-email invite searches).
 	// Empty = the door does not exist on this router.
@@ -198,6 +203,11 @@ func (h *Handler) Mount(r chi.Router, planes role.Planes) {
 						taskRoutes.Use(h.requireAnyScope(
 							scopes.TasksCreate, scopes.TasksUpdate, scopes.TasksManage))
 						h.mountTasks(taskRoutes)
+					})
+				}
+				if h.finance != nil {
+					desk.Group(func(financeRoutes chi.Router) {
+						h.mountFinance(financeRoutes) // the module owns its scope door
 					})
 				}
 			})
