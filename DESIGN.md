@@ -531,7 +531,7 @@ leave (409), and deleting a user promotes the earliest remaining member —
 or soft-deletes a memberless project — through the lazy repair above (the
 legacy `role=all` dev plane keeps the in-process hook).
 
-**The finance application (M0, 2026-11-29).** Finance is the second native
+**The finance application (M0/M1, 2026-11-29).** Finance is the second native
 application and follows the tasks plane rule: `internal/finance` mounts at
 `/admin/finance/v1` on the CMS plane, its tables live in each env's DB
 (`0020_finance_cms.sql`), and the admin plane owns only the scope catalog
@@ -544,8 +544,23 @@ the versioned API root, finer gates land per route. Money is BIGINT minor
 units, assets positive/liabilities negative, and
 `finance_accounts.balance_minor` is a maintained Postgres projection updated
 in the ledger transaction — no Redis, no in-process finance cache, no new
-DSN. Workspaces/plans/budgets/ledger/expenses/contributions/analysis land in
-M1–M6; M0 ships the migrations, module skeleton and wire root.
+DSN.
+
+**M1 workspaces/members/invites:** every workspace query joins the caller's
+membership; non-membership is the one 404, a member attempting an admin verb
+is 403. Workspace creation requires `finance:workspace.manage` (there is no
+role yet); update/archive/invites/roles require the scope AND the workspace
+`admin` role; the store locks the workspace row before counting admins, so the last admin cannot be
+demoted/removed (409). Invites are 7-day rows keyed
+`(workspace_id, invitee_id)` — re-invite upserts the expiry, accept consumes
+the row (expired = 410 then 404), and `GET /invites` is the caller's inbox.
+Member names and the invite typeahead ride the existing identity door
+(username/display-name prefixes or exact email; email never returns); a
+missing identity is repaired lazily (orphan membership/invite removed,
+adminless workspace promotes its earliest member, memberless workspace
+archived). Workspace PATCH is versioned (`If-Match`, 409 carries
+`currentVersion`). Plans/budgets/ledger/expenses/contributions/analysis land
+in M2–M6.
 
 **Notifications are estate-generic (2026-11-27).** One row per user: a
 plain-text title, a SANITIZED inline-HTML body (sanitized on write, and

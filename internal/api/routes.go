@@ -119,9 +119,25 @@ var Matrix = []MatrixRow{
 
 	// finance (2026-11-29): the second lumen-native application, also on the
 	// CMS plane because its tables live in the env's DB. ANY finance scope
-	// opens the versioned API root; finer gates land per route. The admin
-	// plane holds the scope catalog and identity, never the app data.
+	// opens the versioned API root; workspaces read with any finance scope,
+	// create/change/invites/roles need finance:workspace.manage, and the
+	// store re-checks the workspace admin role. The admin plane holds the
+	// scope catalog and identity, never the app data.
 	{"GET", "/admin/finance/v1", false, true},
+	{"GET", "/admin/finance/v1/workspaces", false, true},
+	{"POST", "/admin/finance/v1/workspaces", false, true},
+	{"GET", "/admin/finance/v1/workspaces/{id}", false, true},
+	{"PATCH", "/admin/finance/v1/workspaces/{id}", false, true},
+	{"POST", "/admin/finance/v1/workspaces/{id}/archive", false, true},
+	{"GET", "/admin/finance/v1/workspaces/{id}/members", false, true},
+	{"GET", "/admin/finance/v1/workspaces/{id}/people", false, true},
+	{"POST", "/admin/finance/v1/workspaces/{id}/invites", false, true},
+	{"DELETE", "/admin/finance/v1/workspaces/{id}/invites/{iid}", false, true},
+	{"PATCH", "/admin/finance/v1/workspaces/{id}/members/{uid}", false, true},
+	{"DELETE", "/admin/finance/v1/workspaces/{id}/members/{uid}", false, true},
+	{"GET", "/admin/finance/v1/invites", false, true},
+	{"POST", "/admin/finance/v1/invites/{id}/accept", false, true},
+	{"POST", "/admin/finance/v1/invites/{id}/decline", false, true},
 
 	// ---- CONTENT PLANE (cms only): the §1 reads ----
 	{"GET", "/api/posts", false, true},

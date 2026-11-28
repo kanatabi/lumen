@@ -49,10 +49,19 @@ var (
 	// budget line, version mismatch. The HTTP door answers 409.
 	ErrConflict = errors.New("finance conflict")
 
+	// ErrExpired backs 410 for invite acceptance: the invite existed but its
+	// TTL passed. The row is consumed on the way out, so a retry is 404.
+	ErrExpired = errors.New("invite expired")
+
 	// ErrForbidden confirms the caller's membership but denies the verb
 	// (a member attempting an admin-only workspace action). The HTTP door
 	// answers 403; a non-member is ErrNotFound instead.
 	ErrForbidden = errors.New("forbidden")
+
+	// ErrUnavailable means a module dependency (the pool, the identity
+	// directory) is not wired or not reachable. The HTTP door answers 503;
+	// it is never a silent empty list.
+	ErrUnavailable = errors.New("finance unavailable")
 )
 
 // Principal is the authenticated caller as finance needs them. Scopes are

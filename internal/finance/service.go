@@ -16,8 +16,8 @@ type Service struct {
 }
 
 // NewService wires the module. A nil store is legal only for registration
-// and metadata reads; the first workspace/plan query (M1) requires the real
-// pool and will fail at the store boundary.
+// and metadata reads; the workspace methods return ErrUnavailable until the
+// real pool is present (the composition root always passes one on cms).
 func NewService(store *Store, people identity.Directory) *Service {
 	return &Service{store: store, people: people}
 }
