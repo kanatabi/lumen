@@ -9,6 +9,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/kanatabi/lumen/internal/config"
+	"github.com/kanatabi/lumen/internal/finance"
+	"github.com/kanatabi/lumen/internal/identity"
 	"github.com/kanatabi/lumen/internal/queue"
 	"github.com/kanatabi/lumen/internal/role"
 	"github.com/kanatabi/lumen/internal/search"
@@ -28,8 +30,9 @@ type dependencies struct {
 	config      config.Config
 	pool        *pgxpool.Pool
 	store       *store.PG
-	engine      *search.Service // nil on the admin plane (honest absence)
-	queueClient *queue.Client   // nil on the admin plane (no queue there)
+	engine      *search.Service  // nil on the admin plane (honest absence)
+	queueClient *queue.Client    // nil on the admin plane (no queue there)
+	finance     *finance.Service // cms/all: the app module (also feeds the tick)
 }
 
 // initDependencies loads config and converges the role's world.
@@ -59,6 +62,15 @@ func initDependencies(ctx context.Context) (*dependencies, error) {
 	pg := store.NewPG(pool) // ONE truth wrapper — the queue client and every
 	// role share this exact instance, not parallel constructions
 	deps := &dependencies{config: cfg, pool: pool, store: pg}
+	if cfg.Role != role.Admin {
+		var directory identity.Directory
+		if cfg.Role == role.All {
+			directory = identity.NewLocal(pg)
+		} else {
+			directory = identity.NewRemote(cfg.AdminURL, cfg.IdentityToken)
+		}
+		deps.finance = finance.NewService(finance.NewStore(pool), directory)
+	}
 
 	// the observability wiring (2026-11-15): the timeout lookup reads the
 	// RESOLVED config (env > file > the registry defaults), and the pool
@@ -98,7 +110,11 @@ func initDependencies(ctx context.Context) (*dependencies, error) {
 		return nil, fmt.Errorf("meili bootstrap: %w", err)
 	}
 
-	queueClient, err := queue.New(bootCtx, pool, pg, engine)
+	queueOpts := queue.Options{}
+	if deps.finance != nil {
+		queueOpts.FinanceTick = deps.finance
+	}
+	queueClient, err := queue.NewWithOptions(bootCtx, pool, pg, engine, queueOpts)
 	if err != nil {
 		pool.Close()
 		return nil, fmt.Errorf("queue: %w", err)

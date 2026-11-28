@@ -52,15 +52,38 @@ type Client struct {
 	pool *pgxpool.Pool
 }
 
+// FinanceTicker is the finance app's daily seam. The queue package defines
+// the one method it needs; the composition root passes the module instance,
+// so queue never imports the finance package.
+type FinanceTicker interface {
+	Tick(ctx context.Context) (int, error)
+}
+
+// Options are the composition-root hooks. Zero Options is the index-only
+// client (the existing behavior).
+type Options struct {
+	FinanceTick FinanceTicker
+}
+
 func New(ctx context.Context, pool *pgxpool.Pool, store Store, eng Engine) (*Client, error) {
+	return NewWithOptions(ctx, pool, store, eng, Options{})
+}
+
+func NewWithOptions(ctx context.Context, pool *pgxpool.Pool, store Store, eng Engine, opts Options) (*Client, error) {
 	workers := river.NewWorkers()
 	river.AddWorker(workers, &indexPostWorker{store: store, engine: eng})
 	river.AddWorker(workers, &indexPhotoWorker{store: store, engine: eng})
 	river.AddWorker(workers, &indexTagWorker{store: store, engine: eng})
+	periodicJobs := []*river.PeriodicJob{}
+	if opts.FinanceTick != nil {
+		river.AddWorker(workers, &financePeriodWorker{tick: opts.FinanceTick})
+		periodicJobs = append(periodicJobs, financePeriodJob())
+	}
 
 	rc, err := river.NewClient(riverpgxv5.New(pool), &river.Config{
-		Queues:  map[string]river.QueueConfig{river.QueueDefault: {MaxWorkers: 4}},
-		Workers: workers,
+		Queues:       map[string]river.QueueConfig{river.QueueDefault: {MaxWorkers: 4}},
+		Workers:      workers,
+		PeriodicJobs: periodicJobs,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("river client: %w", err)

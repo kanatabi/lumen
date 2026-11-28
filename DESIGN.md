@@ -559,8 +559,24 @@ Member names and the invite typeahead ride the existing identity door
 missing identity is repaired lazily (orphan membership/invite removed,
 adminless workspace promotes its earliest member, memberless workspace
 archived). Workspace PATCH is versioned (`If-Match`, 409 carries
-`currentVersion`). Plans/budgets/ledger/expenses/contributions/analysis land
-in M2–M6.
+`currentVersion`).
+
+**M2 plans/periods/budgets:** recurring plans generate periods from a
+calendar anchor (weekly/monthly/quarterly/semiannual/yearly, month-length
+clamped; the anchor is applied per n, so Jan 31 → Feb 28 → Mar 31, never a
+drift after February). Fixed plans have one explicit period. `ensurePeriods`
+creates missing rows with `ON CONFLICT (plan_id, starts_on) DO NOTHING` under
+the plan row lock; only the creator copies the previous period, per
+`budget_copy_mode` (`none`/`all`/`recurring_only`) and the per-category
+recurring flag. The lazy path runs on plan/budget reads and the daily
+`finance.period_tick` River job (23:55 Asia/Jakarta, 7-day lookahead,
+`RunOnStart`). Categories are plan-specific; budget lines are independent
+versioned resources (two admins editing different categories both succeed;
+same-line conflict 409 with `currentVersion`); planned income is a period
+field. Manual “copy last period” is a MERGE (missing lines only, income only
+when zero). No whole-period budget PUT. The tick is registered by the
+composition root through `queue.Options`, so `internal/queue` never imports
+the finance module.
 
 **Notifications are estate-generic (2026-11-27).** One row per user: a
 plain-text title, a SANITIZED inline-HTML body (sanitized on write, and

@@ -17,6 +17,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -39,7 +40,7 @@ const (
 	// FinanceRouteCount is the number of routes mountFinance registers. The
 	// composition root logs it; finance_test.go walks the mount and keeps
 	// this number honest.
-	FinanceRouteCount = 15
+	FinanceRouteCount = 32
 )
 
 // financeService is the module surface this package needs. It is an
@@ -64,6 +65,24 @@ type financeService interface {
 	RevokeInvite(ctx context.Context, principal finance.Principal, workspaceID, inviteID string) error
 	SetMemberRole(ctx context.Context, principal finance.Principal, workspaceID, targetID, role string) (finance.Member, error)
 	RemoveMember(ctx context.Context, principal finance.Principal, workspaceID, targetID string) error
+
+	ListPlans(ctx context.Context, principal finance.Principal, workspaceID string) ([]finance.Plan, error)
+	CreatePlan(ctx context.Context, principal finance.Principal, workspaceID string, input finance.PlanInput) (finance.Plan, error)
+	GetPlan(ctx context.Context, principal finance.Principal, planID string) (finance.Plan, error)
+	UpdatePlan(ctx context.Context, principal finance.Principal, planID string, patch finance.PlanPatch, expectedVersion int) (finance.Plan, error)
+	ArchivePlan(ctx context.Context, principal finance.Principal, planID string) error
+	ListPeriods(ctx context.Context, principal finance.Principal, planID string) ([]finance.Period, error)
+	EnsurePeriods(ctx context.Context, principal finance.Principal, planID, through string) (int, error)
+	GetBudget(ctx context.Context, principal finance.Principal, periodID string) (finance.Budget, error)
+	UpdatePlannedIncome(ctx context.Context, principal finance.Principal, periodID string, amount int64, expectedVersion int) (finance.Period, error)
+	ListCategories(ctx context.Context, principal finance.Principal, planID string) ([]finance.Category, error)
+	CreateCategory(ctx context.Context, principal finance.Principal, planID string, input finance.CategoryInput) (finance.Category, error)
+	UpdateCategory(ctx context.Context, principal finance.Principal, categoryID string, input finance.CategoryInput, expectedVersion int) (finance.Category, error)
+	ArchiveCategory(ctx context.Context, principal finance.Principal, categoryID string) error
+	CreateBudgetLine(ctx context.Context, principal finance.Principal, periodID string, input finance.BudgetLineInput) (finance.BudgetLine, error)
+	UpdateBudgetLine(ctx context.Context, principal finance.Principal, lineID string, amount int64, recurring *bool, expectedVersion int) (finance.BudgetLine, error)
+	DeleteBudgetLine(ctx context.Context, principal finance.Principal, lineID string, expectedVersion int) error
+	CopyLastPeriod(ctx context.Context, principal finance.Principal, periodID string) (int, int, error)
 }
 
 // EnableFinance mounts the finance application on the cms plane. A nil
@@ -107,6 +126,42 @@ func (h *Handler) mountFinance(r chi.Router) {
 	r.Get("/finance/v1/invites", h.financeListInvites)
 	r.Post("/finance/v1/invites/{id}/accept", h.financeAcceptInvite)
 	r.Post("/finance/v1/invites/{id}/decline", h.financeDeclineInvite)
+
+	// M2: plans, periods, categories, budget lines. Reads ride any read
+	// scope; plan/category writes plan.write; money writes budget.write.
+	r.With(h.requireAnyScope(finance.ReadScopes()...)).
+		Get("/finance/v1/workspaces/{id}/plans", h.financeListPlans)
+	r.With(h.requireScope(scopes.FinancePlanWrite)).
+		Post("/finance/v1/workspaces/{id}/plans", h.financeCreatePlan)
+	r.With(h.requireAnyScope(finance.ReadScopes()...)).Get("/finance/v1/plans/{id}", h.financeGetPlan)
+	r.With(h.requireScope(scopes.FinancePlanWrite)).
+		Patch("/finance/v1/plans/{id}", h.financeUpdatePlan)
+	r.With(h.requireScope(scopes.FinancePlanWrite)).
+		Post("/finance/v1/plans/{id}/archive", h.financeArchivePlan)
+	r.With(h.requireAnyScope(finance.ReadScopes()...)).
+		Get("/finance/v1/plans/{id}/periods", h.financeListPeriods)
+	r.With(h.requireScope(scopes.FinancePlanWrite)).
+		Post("/finance/v1/plans/{id}/periods/ensure", h.financeEnsurePeriods)
+	r.With(h.requireAnyScope(finance.ReadScopes()...)).
+		Get("/finance/v1/periods/{id}", h.financeGetBudget)
+	r.With(h.requireScope(scopes.FinanceBudgetWrite)).
+		Patch("/finance/v1/periods/{id}", h.financeUpdatePlannedIncome)
+	r.With(h.requireScope(scopes.FinanceBudgetWrite)).
+		Post("/finance/v1/periods/{id}/budget-lines", h.financeCreateBudgetLine)
+	r.With(h.requireScope(scopes.FinanceBudgetWrite)).
+		Post("/finance/v1/periods/{id}/copy", h.financeCopyLastPeriod)
+	r.With(h.requireScope(scopes.FinanceBudgetWrite)).
+		Patch("/finance/v1/budget-lines/{id}", h.financeUpdateBudgetLine)
+	r.With(h.requireScope(scopes.FinanceBudgetWrite)).
+		Delete("/finance/v1/budget-lines/{id}", h.financeDeleteBudgetLine)
+	r.With(h.requireAnyScope(finance.ReadScopes()...)).
+		Get("/finance/v1/plans/{id}/categories", h.financeListCategories)
+	r.With(h.requireScope(scopes.FinancePlanWrite)).
+		Post("/finance/v1/plans/{id}/categories", h.financeCreateCategory)
+	r.With(h.requireScope(scopes.FinancePlanWrite)).
+		Patch("/finance/v1/categories/{id}", h.financeUpdateCategory)
+	r.With(h.requireScope(scopes.FinancePlanWrite)).
+		Delete("/finance/v1/categories/{id}", h.financeArchiveCategory)
 }
 
 // financeMeta answers the API root: app, version, default currency. It is
@@ -509,6 +564,14 @@ func (h *Handler) financeFail(w http.ResponseWriter, r *http.Request, err error)
 		httpx.WriteErr(w, http.StatusNotFound, "not found")
 		return
 	}
+	var duplicate finance.ErrDuplicateBudgetLine
+	if errors.As(err, &duplicate) {
+		httpx.WriteJSON(w, http.StatusConflict, map[string]any{
+			"error":       "duplicate budget line",
+			"currentLine": financeBudgetLineOut(duplicate.Line),
+		})
+		return
+	}
 	var versionConflict finance.ErrVersionConflict
 	switch {
 	case errors.As(err, &versionConflict):
@@ -533,4 +596,480 @@ func (h *Handler) financeFail(w http.ResponseWriter, r *http.Request, err error)
 	default:
 		httpx.Fail(w, r, err)
 	}
+}
+
+// ---- M2 wire shapes ----
+
+type financePlanWire struct {
+	ID              string    `json:"id"`
+	WorkspaceID     string    `json:"workspaceId"`
+	Name            string    `json:"name"`
+	ScheduleType    string    `json:"scheduleType"`
+	Recurrence      *string   `json:"recurrence"`
+	StartsOn        string    `json:"startsOn"`
+	EndsOn          *string   `json:"endsOn"`
+	Currency        string    `json:"currency"`
+	BudgetCopyMode  string    `json:"budgetCopyMode"`
+	Status          string    `json:"status"`
+	Version         int       `json:"version"`
+	CreatedAt       time.Time `json:"createdAt"`
+	CurrentPeriodID *string   `json:"currentPeriodId"`
+}
+
+type financePeriodWire struct {
+	ID                 string `json:"id"`
+	PlanID             string `json:"planId"`
+	StartsOn           string `json:"startsOn"`
+	EndsOn             string `json:"endsOn"`
+	PlannedIncomeMinor int64  `json:"plannedIncomeMinor"`
+	Version            int    `json:"version"`
+	Status             string `json:"status"`
+}
+
+type financeCategoryWire struct {
+	ID        string `json:"id"`
+	PlanID    string `json:"planId"`
+	Name      string `json:"name"`
+	Icon      string `json:"icon"`
+	Color     string `json:"color"`
+	Recurring bool   `json:"recurring"`
+	SortOrder int    `json:"sortOrder"`
+	Version   int    `json:"version"`
+}
+
+type financeBudgetLineWire struct {
+	ID          string               `json:"id"`
+	PeriodID    string               `json:"periodId"`
+	Kind        string               `json:"kind"`
+	CategoryID  *string              `json:"categoryId"`
+	AccountID   *string              `json:"accountId"`
+	AmountMinor int64                `json:"amountMinor"`
+	Recurring   bool                 `json:"recurring"`
+	Version     int                  `json:"version"`
+	Category    *financeCategoryWire `json:"category,omitempty"`
+}
+
+type financeBudgetWire struct {
+	Period             financePeriodWire       `json:"period"`
+	Lines              []financeBudgetLineWire `json:"lines"`
+	PlannedIncomeMinor int64                   `json:"plannedIncomeMinor"`
+	AllocatedMinor     int64                   `json:"allocatedMinor"`
+	UnallocatedMinor   int64                   `json:"unallocatedMinor"`
+	SpentMinor         int64                   `json:"spentMinor"`
+}
+
+func planDate(t time.Time) string { return t.Format("2006-01-02") }
+
+func financePlanOut(p finance.Plan) financePlanWire {
+	var ends *string
+	if p.EndsOn != nil {
+		value := planDate(*p.EndsOn)
+		ends = &value
+	}
+	var recurrence *string
+	if p.Recurrence != "" {
+		value := p.Recurrence
+		recurrence = &value
+	}
+	return financePlanWire{
+		ID: p.ID, WorkspaceID: p.WorkspaceID, Name: p.Name, ScheduleType: p.ScheduleType,
+		Recurrence: recurrence, StartsOn: planDate(p.StartsOn), EndsOn: ends,
+		Currency: p.Currency, BudgetCopyMode: p.BudgetCopyMode, Status: p.Status,
+		Version: p.Version, CreatedAt: p.CreatedAt, CurrentPeriodID: p.CurrentPeriodID,
+	}
+}
+
+func financePeriodOut(p finance.Period) financePeriodWire {
+	return financePeriodWire{
+		ID: p.ID, PlanID: p.PlanID, StartsOn: planDate(p.StartsOn), EndsOn: planDate(p.EndsOn),
+		PlannedIncomeMinor: p.PlannedIncomeMinor, Version: p.Version, Status: p.Status,
+	}
+}
+
+func financeCategoryOut(c finance.Category) financeCategoryWire {
+	return financeCategoryWire{
+		ID: c.ID, PlanID: c.PlanID, Name: c.Name, Icon: c.Icon, Color: c.Color,
+		Recurring: c.Recurring, SortOrder: c.SortOrder, Version: c.Version,
+	}
+}
+
+func financeBudgetLineOut(l finance.BudgetLine) financeBudgetLineWire {
+	out := financeBudgetLineWire{
+		ID: l.ID, PeriodID: l.PeriodID, Kind: l.Kind, CategoryID: l.CategoryID,
+		AccountID: l.AccountID, AmountMinor: l.AmountMinor, Recurring: l.Recurring, Version: l.Version,
+	}
+	if l.Category != nil {
+		category := financeCategoryOut(*l.Category)
+		out.Category = &category
+	}
+	return out
+}
+
+func financeBudgetOut(b finance.Budget) financeBudgetWire {
+	lines := make([]financeBudgetLineWire, len(b.Lines))
+	for i, line := range b.Lines {
+		lines[i] = financeBudgetLineOut(line)
+	}
+	return financeBudgetWire{
+		Period: financePeriodOut(b.Period), Lines: lines,
+		PlannedIncomeMinor: b.PlannedIncome, AllocatedMinor: b.Allocated,
+		UnallocatedMinor: b.Unallocated, SpentMinor: b.SpentMinor,
+	}
+}
+
+// ---- M2 handlers ----
+
+func (h *Handler) financeListPlans(w http.ResponseWriter, r *http.Request) {
+	principal, ok := financePrincipal(w, r)
+	if !ok {
+		return
+	}
+	plans, err := h.finance.ListPlans(r.Context(), principal, chi.URLParam(r, "id"))
+	if err != nil {
+		h.financeFail(w, r, err)
+		return
+	}
+	out := make([]financePlanWire, len(plans))
+	for i, plan := range plans {
+		// The store's LATERAL join already resolved currentPeriodId; the
+		// list stays a pure read (opening a plan runs the lazy ensure).
+		out[i] = financePlanOut(plan)
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"plans": out})
+}
+
+func (h *Handler) financeCreatePlan(w http.ResponseWriter, r *http.Request) {
+	principal, ok := financePrincipal(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		Name           string `json:"name"`
+		ScheduleType   string `json:"scheduleType"`
+		Recurrence     string `json:"recurrence"`
+		StartsOn       string `json:"startsOn"`
+		EndsOn         string `json:"endsOn"`
+		BudgetCopyMode string `json:"budgetCopyMode"`
+	}
+	if !decodeFinanceBody(w, r, &body) {
+		return
+	}
+	plan, err := h.finance.CreatePlan(r.Context(), principal, chi.URLParam(r, "id"),
+		finance.PlanInput{Name: body.Name, ScheduleType: body.ScheduleType, Recurrence: body.Recurrence,
+			StartsOn: body.StartsOn, EndsOn: body.EndsOn, BudgetCopyMode: body.BudgetCopyMode})
+	if err != nil {
+		h.financeFail(w, r, err)
+		return
+	}
+	planWire := financePlanOut(plan)
+	response := map[string]any{"plan": planWire}
+	if periods, err := h.finance.ListPeriods(r.Context(), principal, plan.ID); err == nil && len(periods) > 0 {
+		// `period` is the current envelope when one exists, otherwise the
+		// first generated (upcoming) one. currentPeriodId is set ONLY when a
+		// current period actually exists.
+		payload := periods[0]
+		for _, period := range periods {
+			if period.Status == finance.PeriodCurrent {
+				payload = period
+				id := period.ID
+				planWire.CurrentPeriodID = &id
+				break
+			}
+		}
+		response["period"] = financePeriodOut(payload)
+		response["plan"] = planWire
+	}
+	httpx.WriteJSON(w, http.StatusCreated, response)
+}
+
+func (h *Handler) financeGetPlan(w http.ResponseWriter, r *http.Request) {
+	principal, ok := financePrincipal(w, r)
+	if !ok {
+		return
+	}
+	plan, err := h.finance.GetPlan(r.Context(), principal, chi.URLParam(r, "id"))
+	if err != nil {
+		h.financeFail(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"plan": financePlanOut(plan)})
+}
+
+func (h *Handler) financeUpdatePlan(w http.ResponseWriter, r *http.Request) {
+	principal, ok := financePrincipal(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		Name            *string `json:"name"`
+		Currency        *string `json:"currency"`
+		BudgetCopyMode  *string `json:"budgetCopyMode"`
+		ExpectedVersion int     `json:"expectedVersion"`
+	}
+	if !decodeFinanceBody(w, r, &body) {
+		return
+	}
+	expected, ok := financeExpectedVersion(w, r, body.ExpectedVersion)
+	if !ok {
+		return
+	}
+	plan, err := h.finance.UpdatePlan(r.Context(), principal, chi.URLParam(r, "id"),
+		finance.PlanPatch{Name: body.Name, Currency: body.Currency, BudgetCopyMode: body.BudgetCopyMode}, expected)
+	if err != nil {
+		h.financeFail(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"plan": financePlanOut(plan)})
+}
+
+func (h *Handler) financeArchivePlan(w http.ResponseWriter, r *http.Request) {
+	principal, ok := financePrincipal(w, r)
+	if !ok {
+		return
+	}
+	if err := h.finance.ArchivePlan(r.Context(), principal, chi.URLParam(r, "id")); err != nil {
+		h.financeFail(w, r, err)
+		return
+	}
+	financeNoContent(w)
+}
+
+func (h *Handler) financeListPeriods(w http.ResponseWriter, r *http.Request) {
+	principal, ok := financePrincipal(w, r)
+	if !ok {
+		return
+	}
+	periods, err := h.finance.ListPeriods(r.Context(), principal, chi.URLParam(r, "id"))
+	if err != nil {
+		h.financeFail(w, r, err)
+		return
+	}
+	out := make([]financePeriodWire, len(periods))
+	for i, period := range periods {
+		out[i] = financePeriodOut(period)
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"periods": out})
+}
+
+func (h *Handler) financeEnsurePeriods(w http.ResponseWriter, r *http.Request) {
+	principal, ok := financePrincipal(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		Through string `json:"through"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, financeBodyMax)).Decode(&body); err != nil &&
+		!errors.Is(err, io.EOF) {
+		httpx.WriteErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	created, err := h.finance.EnsurePeriods(r.Context(), principal, chi.URLParam(r, "id"), body.Through)
+	if err != nil {
+		h.financeFail(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"created": created})
+}
+
+func (h *Handler) financeGetBudget(w http.ResponseWriter, r *http.Request) {
+	principal, ok := financePrincipal(w, r)
+	if !ok {
+		return
+	}
+	budget, err := h.finance.GetBudget(r.Context(), principal, chi.URLParam(r, "id"))
+	if err != nil {
+		h.financeFail(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"budget": financeBudgetOut(budget)})
+}
+
+func (h *Handler) financeUpdatePlannedIncome(w http.ResponseWriter, r *http.Request) {
+	principal, ok := financePrincipal(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		PlannedIncomeMinor int64 `json:"plannedIncomeMinor"`
+		ExpectedVersion    int   `json:"expectedVersion"`
+	}
+	if !decodeFinanceBody(w, r, &body) {
+		return
+	}
+	expected, ok := financeExpectedVersion(w, r, body.ExpectedVersion)
+	if !ok {
+		return
+	}
+	period, err := h.finance.UpdatePlannedIncome(r.Context(), principal, chi.URLParam(r, "id"),
+		body.PlannedIncomeMinor, expected)
+	if err != nil {
+		h.financeFail(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"period": financePeriodOut(period)})
+}
+
+func (h *Handler) financeCreateBudgetLine(w http.ResponseWriter, r *http.Request) {
+	principal, ok := financePrincipal(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		Kind        string  `json:"kind"`
+		CategoryID  *string `json:"categoryId"`
+		AccountID   *string `json:"accountId"`
+		AmountMinor int64   `json:"amountMinor"`
+		Recurring   *bool   `json:"recurring"`
+	}
+	if !decodeFinanceBody(w, r, &body) {
+		return
+	}
+	line, err := h.finance.CreateBudgetLine(r.Context(), principal, chi.URLParam(r, "id"),
+		finance.BudgetLineInput{Kind: body.Kind, CategoryID: body.CategoryID, AccountID: body.AccountID,
+			AmountMinor: body.AmountMinor, Recurring: body.Recurring})
+	if err != nil {
+		h.financeFail(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusCreated, map[string]any{"line": financeBudgetLineOut(line)})
+}
+
+func (h *Handler) financeUpdateBudgetLine(w http.ResponseWriter, r *http.Request) {
+	principal, ok := financePrincipal(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		AmountMinor     int64 `json:"amountMinor"`
+		Recurring       *bool `json:"recurring"`
+		ExpectedVersion int   `json:"expectedVersion"`
+	}
+	if !decodeFinanceBody(w, r, &body) {
+		return
+	}
+	expected, ok := financeExpectedVersion(w, r, body.ExpectedVersion)
+	if !ok {
+		return
+	}
+	line, err := h.finance.UpdateBudgetLine(r.Context(), principal, chi.URLParam(r, "id"),
+		body.AmountMinor, body.Recurring, expected)
+	if err != nil {
+		h.financeFail(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"line": financeBudgetLineOut(line)})
+}
+
+func (h *Handler) financeDeleteBudgetLine(w http.ResponseWriter, r *http.Request) {
+	principal, ok := financePrincipal(w, r)
+	if !ok {
+		return
+	}
+	expected, ok := financeExpectedVersion(w, r, 0)
+	if !ok {
+		return
+	}
+	if err := h.finance.DeleteBudgetLine(r.Context(), principal, chi.URLParam(r, "id"), expected); err != nil {
+		h.financeFail(w, r, err)
+		return
+	}
+	financeNoContent(w)
+}
+
+func (h *Handler) financeCopyLastPeriod(w http.ResponseWriter, r *http.Request) {
+	principal, ok := financePrincipal(w, r)
+	if !ok {
+		return
+	}
+	created, skipped, err := h.finance.CopyLastPeriod(r.Context(), principal, chi.URLParam(r, "id"))
+	if err != nil {
+		h.financeFail(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"created": created, "skipped": skipped})
+}
+
+func (h *Handler) financeListCategories(w http.ResponseWriter, r *http.Request) {
+	principal, ok := financePrincipal(w, r)
+	if !ok {
+		return
+	}
+	categories, err := h.finance.ListCategories(r.Context(), principal, chi.URLParam(r, "id"))
+	if err != nil {
+		h.financeFail(w, r, err)
+		return
+	}
+	out := make([]financeCategoryWire, len(categories))
+	for i, category := range categories {
+		out[i] = financeCategoryOut(category)
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"categories": out})
+}
+
+func (h *Handler) financeCreateCategory(w http.ResponseWriter, r *http.Request) {
+	principal, ok := financePrincipal(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		Name      string `json:"name"`
+		Icon      string `json:"icon"`
+		Color     string `json:"color"`
+		Recurring bool   `json:"recurring"`
+		SortOrder int    `json:"sortOrder"`
+	}
+	if !decodeFinanceBody(w, r, &body) {
+		return
+	}
+	category, err := h.finance.CreateCategory(r.Context(), principal, chi.URLParam(r, "id"),
+		finance.CategoryInput{Name: body.Name, Icon: body.Icon, Color: body.Color,
+			Recurring: body.Recurring, SortOrder: body.SortOrder})
+	if err != nil {
+		h.financeFail(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusCreated, map[string]any{"category": financeCategoryOut(category)})
+}
+
+func (h *Handler) financeUpdateCategory(w http.ResponseWriter, r *http.Request) {
+	principal, ok := financePrincipal(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		Name            string `json:"name"`
+		Icon            string `json:"icon"`
+		Color           string `json:"color"`
+		Recurring       bool   `json:"recurring"`
+		SortOrder       int    `json:"sortOrder"`
+		ExpectedVersion int    `json:"expectedVersion"`
+	}
+	if !decodeFinanceBody(w, r, &body) {
+		return
+	}
+	expected, ok := financeExpectedVersion(w, r, body.ExpectedVersion)
+	if !ok {
+		return
+	}
+	category, err := h.finance.UpdateCategory(r.Context(), principal, chi.URLParam(r, "id"),
+		finance.CategoryInput{Name: body.Name, Icon: body.Icon, Color: body.Color,
+			Recurring: body.Recurring, SortOrder: body.SortOrder}, expected)
+	if err != nil {
+		h.financeFail(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"category": financeCategoryOut(category)})
+}
+
+func (h *Handler) financeArchiveCategory(w http.ResponseWriter, r *http.Request) {
+	principal, ok := financePrincipal(w, r)
+	if !ok {
+		return
+	}
+	if err := h.finance.ArchiveCategory(r.Context(), principal, chi.URLParam(r, "id")); err != nil {
+		h.financeFail(w, r, err)
+		return
+	}
+	financeNoContent(w)
 }

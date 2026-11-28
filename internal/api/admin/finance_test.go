@@ -26,6 +26,7 @@ type fakeFinance struct {
 	members    []finance.Member
 	invites    []finance.Invite
 	invite     finance.Invite
+	periods    []finance.Period
 	created    bool
 	err        error
 }
@@ -135,6 +136,124 @@ func (f *fakeFinance) SetMemberRole(_ context.Context, _ finance.Principal, _, t
 
 func (f *fakeFinance) RemoveMember(context.Context, finance.Principal, string, string) error {
 	return f.err
+}
+
+func (f *fakeFinance) ListPlans(context.Context, finance.Principal, string) ([]finance.Plan, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	return []finance.Plan{{ID: "p-1", WorkspaceID: "ws-1", Name: "Family", ScheduleType: "recurring",
+		Recurrence: "monthly", Currency: "IDR", BudgetCopyMode: "none", Status: "active", Version: 1}}, nil
+}
+
+func (f *fakeFinance) CreatePlan(_ context.Context, _ finance.Principal, _ string, input finance.PlanInput) (finance.Plan, error) {
+	if f.err != nil {
+		return finance.Plan{}, f.err
+	}
+	return finance.Plan{ID: "p-1", WorkspaceID: "ws-1", Name: input.Name, ScheduleType: input.ScheduleType,
+		Recurrence: input.Recurrence, Currency: "IDR", BudgetCopyMode: input.BudgetCopyMode,
+		Status: "active", Version: 1}, nil
+}
+
+func (f *fakeFinance) GetPlan(context.Context, finance.Principal, string) (finance.Plan, error) {
+	if f.err != nil {
+		return finance.Plan{}, f.err
+	}
+	return finance.Plan{ID: "p-1", WorkspaceID: "ws-1", Name: "Family", ScheduleType: "recurring",
+		Recurrence: "monthly", Currency: "IDR", BudgetCopyMode: "none", Status: "active", Version: 1}, nil
+}
+
+func (f *fakeFinance) UpdatePlan(_ context.Context, _ finance.Principal, _ string, patch finance.PlanPatch, _ int) (finance.Plan, error) {
+	if f.err != nil {
+		return finance.Plan{}, f.err
+	}
+	plan := finance.Plan{ID: "p-1", WorkspaceID: "ws-1", Name: "Family", ScheduleType: "recurring",
+		Recurrence: "monthly", Currency: "IDR", BudgetCopyMode: "none", Status: "active", Version: 2}
+	if patch.Name != nil {
+		plan.Name = *patch.Name
+	}
+	return plan, nil
+}
+
+func (f *fakeFinance) ArchivePlan(context.Context, finance.Principal, string) error {
+	return f.err
+}
+
+func (f *fakeFinance) ListPeriods(context.Context, finance.Principal, string) ([]finance.Period, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	if f.periods != nil {
+		return f.periods, nil
+	}
+	return []finance.Period{{ID: "per-1", PlanID: "p-1", PlannedIncomeMinor: 100, Version: 1, Status: "current"}}, nil
+}
+
+func (f *fakeFinance) EnsurePeriods(context.Context, finance.Principal, string, string) (int, error) {
+	return 1, f.err
+}
+
+func (f *fakeFinance) GetBudget(context.Context, finance.Principal, string) (finance.Budget, error) {
+	if f.err != nil {
+		return finance.Budget{}, f.err
+	}
+	return finance.Budget{Period: finance.Period{ID: "per-1", PlanID: "p-1", Version: 1, Status: "current"},
+		PlannedIncome: 100, Allocated: 40, Unallocated: 60}, nil
+}
+
+func (f *fakeFinance) UpdatePlannedIncome(context.Context, finance.Principal, string, int64, int) (finance.Period, error) {
+	if f.err != nil {
+		return finance.Period{}, f.err
+	}
+	return finance.Period{ID: "per-1", PlanID: "p-1", PlannedIncomeMinor: 100, Version: 2, Status: "current"}, nil
+}
+
+func (f *fakeFinance) ListCategories(context.Context, finance.Principal, string) ([]finance.Category, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	return []finance.Category{{ID: "c-1", PlanID: "p-1", Name: "Groceries", Recurring: true, Version: 1}}, nil
+}
+
+func (f *fakeFinance) CreateCategory(_ context.Context, _ finance.Principal, _ string, input finance.CategoryInput) (finance.Category, error) {
+	if f.err != nil {
+		return finance.Category{}, f.err
+	}
+	return finance.Category{ID: "c-1", PlanID: "p-1", Name: input.Name, Recurring: input.Recurring, Version: 1}, nil
+}
+
+func (f *fakeFinance) UpdateCategory(_ context.Context, _ finance.Principal, _ string, input finance.CategoryInput, _ int) (finance.Category, error) {
+	if f.err != nil {
+		return finance.Category{}, f.err
+	}
+	return finance.Category{ID: "c-1", PlanID: "p-1", Name: input.Name, Recurring: input.Recurring, Version: 2}, nil
+}
+
+func (f *fakeFinance) ArchiveCategory(context.Context, finance.Principal, string) error {
+	return f.err
+}
+
+func (f *fakeFinance) CreateBudgetLine(_ context.Context, _ finance.Principal, _ string, input finance.BudgetLineInput) (finance.BudgetLine, error) {
+	if f.err != nil {
+		return finance.BudgetLine{}, f.err
+	}
+	return finance.BudgetLine{ID: "bl-1", PeriodID: "per-1", Kind: input.Kind,
+		CategoryID: input.CategoryID, AccountID: input.AccountID, AmountMinor: input.AmountMinor, Version: 1}, nil
+}
+
+func (f *fakeFinance) UpdateBudgetLine(_ context.Context, _ finance.Principal, _ string, amount int64, _ *bool, _ int) (finance.BudgetLine, error) {
+	if f.err != nil {
+		return finance.BudgetLine{}, f.err
+	}
+	return finance.BudgetLine{ID: "bl-1", PeriodID: "per-1", Kind: "expense", AmountMinor: amount, Version: 2}, nil
+}
+
+func (f *fakeFinance) DeleteBudgetLine(context.Context, finance.Principal, string, int) error {
+	return f.err
+}
+
+func (f *fakeFinance) CopyLastPeriod(context.Context, finance.Principal, string) (int, int, error) {
+	return 1, 1, f.err
 }
 
 // financeScopeRouter mounts the REAL finance group behind a principal
@@ -251,6 +370,13 @@ func TestFinanceRouteScopeMatrix(t *testing.T) {
 		{"inbox opens for a write grant", "GET", "/admin/finance/v1/invites", "finance:plan.write", "", http.StatusOK},
 		{"accept opens for a write grant", "POST", "/admin/finance/v1/invites/i-1/accept", "finance:expense.write", "", http.StatusOK},
 		{"remove with manage", "DELETE", "/admin/finance/v1/workspaces/ws-1/members/u-2", "finance:workspace.manage", "", http.StatusNoContent},
+		{"plans need a read", "GET", "/admin/finance/v1/workspaces/ws-1/plans", "finance:plan.read", "", http.StatusOK},
+		{"create plan needs plan.write", "POST", "/admin/finance/v1/workspaces/ws-1/plans", "finance:plan.read", `{"name":"Family","scheduleType":"recurring","recurrence":"monthly","startsOn":"2027-01-01"}`, http.StatusForbidden},
+		{"create plan with plan.write", "POST", "/admin/finance/v1/workspaces/ws-1/plans", "finance:plan.write", `{"name":"Family","scheduleType":"recurring","recurrence":"monthly","startsOn":"2027-01-01"}`, http.StatusCreated},
+		{"budget needs a read", "GET", "/admin/finance/v1/periods/per-1", "finance:plan.read", "", http.StatusOK},
+		{"planned income needs budget.write", "PATCH", "/admin/finance/v1/periods/per-1", "finance:plan.write", `{"plannedIncomeMinor":100,"expectedVersion":1}`, http.StatusForbidden},
+		{"create line with budget.write", "POST", "/admin/finance/v1/periods/per-1/budget-lines", "finance:budget.write", `{"kind":"expense","amountMinor":100}`, http.StatusCreated},
+		{"delete line with budget.write", "DELETE", "/admin/finance/v1/budget-lines/bl-1", "finance:budget.write", "", http.StatusNoContent},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
@@ -259,6 +385,9 @@ func TestFinanceRouteScopeMatrix(t *testing.T) {
 			handler.EnableFinance(fake)
 			response := httptest.NewRecorder()
 			request := httptest.NewRequest(testCase.method, testCase.path, strings.NewReader(testCase.body))
+			if testCase.method == "DELETE" {
+				request.Header.Set("If-Match", "1")
+			}
 			financeScopeRouter(handler, testCase.scope).ServeHTTP(response, request)
 			if response.Code != testCase.want {
 				t.Fatalf("status = %d, want %d (body %s)", response.Code, testCase.want, response.Body.String())
@@ -340,5 +469,52 @@ func TestFinanceNoContentIsPrivate(t *testing.T) {
 	}
 	if got := response.Header().Get("Cache-Control"); got != "no-store" {
 		t.Fatalf("Cache-Control = %q, want no-store", got)
+	}
+}
+
+// TestFinanceCreatePlanCurrentPeriodWire pins the response contract: an
+// upcoming first period does NOT become currentPeriodId; a current one does.
+func TestFinanceCreatePlanCurrentPeriodWire(t *testing.T) {
+	cases := []struct {
+		name    string
+		period  finance.Period
+		wantCur bool
+	}{
+		{"upcoming", finance.Period{ID: "per-up", PlanID: "p-1", Status: finance.PeriodUpcoming, Version: 1}, false},
+		{"current", finance.Period{ID: "per-cur", PlanID: "p-1", Status: finance.PeriodCurrent, Version: 1}, true},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			handler := New(nil)
+			handler.EnableFinance(&fakeFinance{periods: []finance.Period{testCase.period}})
+			response := httptest.NewRecorder()
+			request := httptest.NewRequest("POST", "/admin/finance/v1/workspaces/ws-1/plans",
+				strings.NewReader(`{"name":"Plan","scheduleType":"recurring","recurrence":"monthly","startsOn":"2027-01-01"}`))
+			financeScopeRouter(handler, "finance:plan.write").ServeHTTP(response, request)
+			if response.Code != http.StatusCreated {
+				t.Fatalf("status = %d, body %s", response.Code, response.Body.String())
+			}
+			var body struct {
+				Plan struct {
+					CurrentPeriodID *string `json:"currentPeriodId"`
+				} `json:"plan"`
+				Period struct {
+					ID string `json:"id"`
+				} `json:"period"`
+			}
+			if err := json.NewDecoder(response.Body).Decode(&body); err != nil {
+				t.Fatal(err)
+			}
+			if body.Period.ID != testCase.period.ID {
+				t.Fatalf("period = %s, want %s", body.Period.ID, testCase.period.ID)
+			}
+			if testCase.wantCur {
+				if body.Plan.CurrentPeriodID == nil || *body.Plan.CurrentPeriodID != testCase.period.ID {
+					t.Fatalf("currentPeriodId = %v, want %s", body.Plan.CurrentPeriodID, testCase.period.ID)
+				}
+			} else if body.Plan.CurrentPeriodID != nil {
+				t.Fatalf("upcoming plan currentPeriodId = %v, want null", *body.Plan.CurrentPeriodID)
+			}
+		})
 	}
 }

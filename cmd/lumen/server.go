@@ -18,7 +18,6 @@ import (
 	"github.com/kanatabi/lumen/internal/authz"
 	"github.com/kanatabi/lumen/internal/bao"
 	"github.com/kanatabi/lumen/internal/config"
-	"github.com/kanatabi/lumen/internal/finance"
 	"github.com/kanatabi/lumen/internal/identity"
 	"github.com/kanatabi/lumen/internal/media"
 	"github.com/kanatabi/lumen/internal/notifications"
@@ -190,7 +189,7 @@ func buildContentPlane(deps *dependencies) *admin.Handler {
 	if cfg.IdentityToken == "" {
 		log.Print("finance: OFF — cms requires LUMEN_IDENTITY_TOKEN (defense in depth; ValidateServer should have rejected this config)")
 	} else {
-		enableFinance(deps, handler, identity.NewRemote(cfg.AdminURL, cfg.IdentityToken))
+		enableFinance(deps, handler)
 	}
 	return handler
 }
@@ -222,7 +221,7 @@ func buildAllPlane(deps *dependencies) *admin.Handler {
 	notificationService := enableNotifications(deps, handler)
 	handler.EnableIdentity(cfg.IdentityToken)
 	taskService := enableTasks(deps, handler, identity.NewLocal(deps.store), notificationService)
-	enableFinance(deps, handler, identity.NewLocal(deps.store))
+	enableFinance(deps, handler)
 	adminSvc.EnableTasksLifecycle(taskService) // dev-only: the in-process C4 hook
 	return handler
 }
@@ -261,9 +260,12 @@ func enableTasks(deps *dependencies, handler *admin.Handler, directory identity.
 // legacy all plane). Its pool is the process pool: there is no new DSN and
 // no second database. The directory is the admin identity door; the cms
 // caller refuses to enable finance without the token (fail closed).
-func enableFinance(deps *dependencies, handler *admin.Handler, directory identity.Directory) {
-	financeService := finance.NewService(finance.NewStore(deps.pool), directory)
-	handler.EnableFinance(financeService)
+func enableFinance(deps *dependencies, handler *admin.Handler) {
+	if deps.finance == nil {
+		log.Print("finance: OFF — no module instance in this composition (admin plane)")
+		return
+	}
+	handler.EnableFinance(deps.finance)
 	log.Printf("finance: enabled on the cms plane (%d routes)", admin.FinanceRouteCount)
 }
 
