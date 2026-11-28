@@ -578,6 +578,21 @@ when zero). No whole-period budget PUT. The tick is registered by the
 composition root through `queue.Options`, so `internal/queue` never imports
 the finance module.
 
+**M3 accounts/ledger:** accounts are workspace-level, signed (assets positive,
+cards/loans negative), with the opening balance locked once ledger history
+exists. Every actual money movement writes `finance_ledger_entries` and
+updates `finance_accounts.balance_minor` in the same transaction; income is
+`+`, expenses `−`, transfers are a paired `−/+` sharing `transfer_id`, and a
+debt payment is a principal transfer plus an optional `interest` entry. The
+ledger service locks account rows in UUID order, so opposite-direction
+transfers cannot deadlock; `client_id` (UUID) makes income/transfers/debt
+payments idempotent. Account setup is a workspace-admin action
+(`finance:workspace.manage` + admin role); actual money movement uses
+`finance:expense.write`. `opening + sum(ledger) = balance` is the
+reconciliation invariant. The API exposes accounts, a keyset ledger, income,
+transfers and debt payments; M4 will reuse `PostExpenseEntry` for basket
+expenses.
+
 **Notifications are estate-generic (2026-11-27).** One row per user: a
 plain-text title, a SANITIZED inline-HTML body (sanitized on write, and
 again by the portal on render), a JSONB payload whose `url`, when

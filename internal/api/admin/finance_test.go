@@ -28,6 +28,7 @@ type fakeFinance struct {
 	invite     finance.Invite
 	periods    []finance.Period
 	created    bool
+	replayed   bool
 	err        error
 }
 
@@ -256,6 +257,79 @@ func (f *fakeFinance) CopyLastPeriod(context.Context, finance.Principal, string)
 	return 1, 1, f.err
 }
 
+func (f *fakeFinance) ListAccounts(context.Context, finance.Principal, string) ([]finance.Account, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	return []finance.Account{{ID: "a-1", WorkspaceID: "ws-1", Name: "Bank", Type: "bank",
+		Currency: "IDR", OpeningBalanceMinor: 1000, BalanceMinor: 1000, Version: 1}}, nil
+}
+
+func (f *fakeFinance) GetAccount(context.Context, finance.Principal, string) (finance.Account, error) {
+	if f.err != nil {
+		return finance.Account{}, f.err
+	}
+	return finance.Account{ID: "a-1", WorkspaceID: "ws-1", Name: "Bank", Type: "bank",
+		Currency: "IDR", OpeningBalanceMinor: 1000, BalanceMinor: 1000, Version: 1}, nil
+}
+
+func (f *fakeFinance) CreateAccount(_ context.Context, _ finance.Principal, _ string, input finance.AccountInput) (finance.Account, error) {
+	if f.err != nil {
+		return finance.Account{}, f.err
+	}
+	return finance.Account{ID: "a-1", WorkspaceID: "ws-1", Name: input.Name, Type: input.Type,
+		Currency: "IDR", OpeningBalanceMinor: input.OpeningBalanceMinor,
+		BalanceMinor: input.OpeningBalanceMinor, Version: 1}, nil
+}
+
+func (f *fakeFinance) UpdateAccount(_ context.Context, _ finance.Principal, _ string, patch finance.AccountPatch, _ int) (finance.Account, error) {
+	if f.err != nil {
+		return finance.Account{}, f.err
+	}
+	name := "Bank"
+	if patch.Name != nil {
+		name = *patch.Name
+	}
+	return finance.Account{ID: "a-1", WorkspaceID: "ws-1", Name: name, Type: "bank",
+		Currency: "IDR", OpeningBalanceMinor: 1000, BalanceMinor: 1000, Version: 2}, nil
+}
+
+func (f *fakeFinance) PostIncome(context.Context, finance.Principal, string, string, int64, string, string, string) (finance.LedgerEntry, bool, error) {
+	if f.err != nil {
+		return finance.LedgerEntry{}, false, f.err
+	}
+	return finance.LedgerEntry{ID: "l-1", WorkspaceID: "ws-1", AccountID: "a-1", Kind: "income",
+		AmountMinor: 100, Currency: "IDR"}, f.replayed, nil
+}
+
+func (f *fakeFinance) PostTransfer(context.Context, finance.Principal, string, string, string, int64, string, string, string) (finance.TransferResult, bool, error) {
+	if f.err != nil {
+		return finance.TransferResult{}, false, f.err
+	}
+	return finance.TransferResult{Out: []finance.LedgerEntry{
+		{ID: "l-1", WorkspaceID: "ws-1", AccountID: "a-1", Kind: "transfer", AmountMinor: -100, Currency: "IDR"},
+		{ID: "l-2", WorkspaceID: "ws-1", AccountID: "a-2", Kind: "transfer", AmountMinor: 100, Currency: "IDR"},
+	}}, f.replayed, nil
+}
+
+func (f *fakeFinance) PostDebtPayment(context.Context, finance.Principal, string, string, string, int64, int64, string, string, string) (finance.TransferResult, bool, error) {
+	if f.err != nil {
+		return finance.TransferResult{}, false, f.err
+	}
+	return finance.TransferResult{Out: []finance.LedgerEntry{
+		{ID: "l-1", WorkspaceID: "ws-1", AccountID: "a-1", Kind: "transfer", AmountMinor: -100, Currency: "IDR"},
+	}}, f.replayed, nil
+}
+
+func (f *fakeFinance) ListLedger(context.Context, finance.Principal, string, string, string, string, string, string, int) (finance.LedgerPage, error) {
+	if f.err != nil {
+		return finance.LedgerPage{}, f.err
+	}
+	return finance.LedgerPage{Entries: []finance.LedgerEntry{
+		{ID: "l-1", WorkspaceID: "ws-1", AccountID: "a-1", Kind: "income", AmountMinor: 100, Currency: "IDR"},
+	}}, nil
+}
+
 // financeScopeRouter mounts the REAL finance group behind a principal
 // injector. The scope gate is applied by mountFinance itself, so these tests
 // fail if the production door is removed or weakened.
@@ -377,6 +451,14 @@ func TestFinanceRouteScopeMatrix(t *testing.T) {
 		{"planned income needs budget.write", "PATCH", "/admin/finance/v1/periods/per-1", "finance:plan.write", `{"plannedIncomeMinor":100,"expectedVersion":1}`, http.StatusForbidden},
 		{"create line with budget.write", "POST", "/admin/finance/v1/periods/per-1/budget-lines", "finance:budget.write", `{"kind":"expense","amountMinor":100}`, http.StatusCreated},
 		{"delete line with budget.write", "DELETE", "/admin/finance/v1/budget-lines/bl-1", "finance:budget.write", "", http.StatusNoContent},
+		{"accounts need a read", "GET", "/admin/finance/v1/workspaces/ws-1/accounts", "finance:read", "", http.StatusOK},
+		{"account create needs manage", "POST", "/admin/finance/v1/workspaces/ws-1/accounts", "finance:read", `{"name":"Bank","type":"bank"}`, http.StatusForbidden},
+		{"account create with manage", "POST", "/admin/finance/v1/workspaces/ws-1/accounts", "finance:workspace.manage", `{"name":"Bank","type":"bank"}`, http.StatusCreated},
+		{"ledger needs a read", "GET", "/admin/finance/v1/workspaces/ws-1/ledger", "finance:read", "", http.StatusOK},
+		{"income needs expense.write", "POST", "/admin/finance/v1/workspaces/ws-1/income", "finance:read", `{"accountId":"a-1","amountMinor":100}`, http.StatusForbidden},
+		{"income with expense.write", "POST", "/admin/finance/v1/workspaces/ws-1/income", "finance:expense.write", `{"accountId":"a-1","amountMinor":100}`, http.StatusCreated},
+		{"transfer with expense.write", "POST", "/admin/finance/v1/workspaces/ws-1/transfers", "finance:expense.write", `{"fromAccountId":"a-1","toAccountId":"a-2","amountMinor":100}`, http.StatusCreated},
+		{"debt with expense.write", "POST", "/admin/finance/v1/workspaces/ws-1/debt-payments", "finance:expense.write", `{"sourceAccountId":"a-1","liabilityAccountId":"a-2","principalMinor":100}`, http.StatusCreated},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
@@ -516,5 +598,24 @@ func TestFinanceCreatePlanCurrentPeriodWire(t *testing.T) {
 				t.Fatalf("upcoming plan currentPeriodId = %v, want null", *body.Plan.CurrentPeriodID)
 			}
 		})
+	}
+}
+
+// TestFinanceMoneyReplayStatus pins 201 fresh vs 200 idempotent replay.
+func TestFinanceMoneyReplayStatus(t *testing.T) {
+	for _, replayed := range []bool{false, true} {
+		handler := New(nil)
+		handler.EnableFinance(&fakeFinance{replayed: replayed})
+		response := httptest.NewRecorder()
+		request := httptest.NewRequest("POST", "/admin/finance/v1/workspaces/ws-1/income",
+			strings.NewReader(`{"accountId":"a-1","amountMinor":100,"clientId":"aaaaaaaa-0000-0000-0000-000000000001"}`))
+		financeScopeRouter(handler, "finance:expense.write").ServeHTTP(response, request)
+		want := http.StatusCreated
+		if replayed {
+			want = http.StatusOK
+		}
+		if response.Code != want {
+			t.Fatalf("replayed=%v status = %d, want %d", replayed, response.Code, want)
+		}
 	}
 }

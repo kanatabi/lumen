@@ -40,7 +40,7 @@ const (
 	// FinanceRouteCount is the number of routes mountFinance registers. The
 	// composition root logs it; finance_test.go walks the mount and keeps
 	// this number honest.
-	FinanceRouteCount = 32
+	FinanceRouteCount = 41
 )
 
 // financeService is the module surface this package needs. It is an
@@ -83,6 +83,15 @@ type financeService interface {
 	UpdateBudgetLine(ctx context.Context, principal finance.Principal, lineID string, amount int64, recurring *bool, expectedVersion int) (finance.BudgetLine, error)
 	DeleteBudgetLine(ctx context.Context, principal finance.Principal, lineID string, expectedVersion int) error
 	CopyLastPeriod(ctx context.Context, principal finance.Principal, periodID string) (int, int, error)
+
+	ListAccounts(ctx context.Context, principal finance.Principal, workspaceID string) ([]finance.Account, error)
+	GetAccount(ctx context.Context, principal finance.Principal, accountID string) (finance.Account, error)
+	CreateAccount(ctx context.Context, principal finance.Principal, workspaceID string, input finance.AccountInput) (finance.Account, error)
+	UpdateAccount(ctx context.Context, principal finance.Principal, accountID string, patch finance.AccountPatch, expectedVersion int) (finance.Account, error)
+	PostIncome(ctx context.Context, principal finance.Principal, workspaceID, accountID string, amount int64, occurredOn, description, clientID string) (finance.LedgerEntry, bool, error)
+	PostTransfer(ctx context.Context, principal finance.Principal, workspaceID, fromID, toID string, amount int64, occurredOn, description, clientID string) (finance.TransferResult, bool, error)
+	PostDebtPayment(ctx context.Context, principal finance.Principal, workspaceID, sourceID, liabilityID string, principalMinor, interestMinor int64, occurredOn, description, clientID string) (finance.TransferResult, bool, error)
+	ListLedger(ctx context.Context, principal finance.Principal, workspaceID, accountID, kind, from, to, cursor string, limit int) (finance.LedgerPage, error)
 }
 
 // EnableFinance mounts the finance application on the cms plane. A nil
@@ -162,6 +171,26 @@ func (h *Handler) mountFinance(r chi.Router) {
 		Patch("/finance/v1/categories/{id}", h.financeUpdateCategory)
 	r.With(h.requireScope(scopes.FinancePlanWrite)).
 		Delete("/finance/v1/categories/{id}", h.financeArchiveCategory)
+
+	// M3: accounts + actual money movement.
+	r.With(h.requireAnyScope(finance.ReadScopes()...)).
+		Get("/finance/v1/workspaces/{id}/accounts", h.financeListAccounts)
+	r.With(h.requireScope(scopes.FinanceWorkspaceManage)).
+		Post("/finance/v1/workspaces/{id}/accounts", h.financeCreateAccount)
+	r.With(h.requireAnyScope(finance.ReadScopes()...)).
+		Get("/finance/v1/accounts/{id}", h.financeGetAccount)
+	r.With(h.requireScope(scopes.FinanceWorkspaceManage)).
+		Patch("/finance/v1/accounts/{id}", h.financeUpdateAccount)
+	r.With(h.requireAnyScope(finance.ReadScopes()...)).
+		Get("/finance/v1/workspaces/{id}/ledger", h.financeListLedger)
+	r.With(h.requireAnyScope(finance.ReadScopes()...)).
+		Get("/finance/v1/workspaces/{id}/income", h.financeListIncome)
+	r.With(h.requireScope(scopes.FinanceExpenseWrite)).
+		Post("/finance/v1/workspaces/{id}/income", h.financePostIncome)
+	r.With(h.requireScope(scopes.FinanceExpenseWrite)).
+		Post("/finance/v1/workspaces/{id}/transfers", h.financePostTransfer)
+	r.With(h.requireScope(scopes.FinanceExpenseWrite)).
+		Post("/finance/v1/workspaces/{id}/debt-payments", h.financePostDebtPayment)
 }
 
 // financeMeta answers the API root: app, version, default currency. It is
@@ -562,6 +591,11 @@ func (h *Handler) financeFail(w http.ResponseWriter, r *http.Request, err error)
 	if errors.As(err, &pgErr) && pgErr.Code == "22P02" {
 		// A malformed UUID in a path is a not-found id, never a 500.
 		httpx.WriteErr(w, http.StatusNotFound, "not found")
+		return
+	}
+	if errors.As(err, &pgErr) && (pgErr.Code == "40P01" || pgErr.Code == "40001") {
+		// Deadlock/serialization exhaustion: the caller may retry safely.
+		httpx.WriteErr(w, http.StatusConflict, "conflict — retry")
 		return
 	}
 	var duplicate finance.ErrDuplicateBudgetLine
@@ -1072,4 +1106,296 @@ func (h *Handler) financeArchiveCategory(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	financeNoContent(w)
+}
+
+// ---- M3 wire shapes ----
+
+type financeAccountWire struct {
+	ID                  string     `json:"id"`
+	WorkspaceID         string     `json:"workspaceId"`
+	Name                string     `json:"name"`
+	Type                string     `json:"type"`
+	Currency            string     `json:"currency"`
+	OpeningBalanceMinor int64      `json:"openingBalanceMinor"`
+	BalanceMinor        int64      `json:"balanceMinor"`
+	CreditLimitMinor    *int64     `json:"creditLimitMinor"`
+	StatementDay        *int       `json:"statementDay"`
+	DueDay              *int       `json:"dueDay"`
+	InterestRateBPS     *int       `json:"interestRateBps"`
+	ArchivedAt          *time.Time `json:"archivedAt"`
+	Version             int        `json:"version"`
+	CreatedAt           time.Time  `json:"createdAt"`
+}
+
+type financeLedgerWire struct {
+	ID               string    `json:"id"`
+	WorkspaceID      string    `json:"workspaceId"`
+	AccountID        string    `json:"accountId"`
+	Kind             string    `json:"kind"`
+	AmountMinor      int64     `json:"amountMinor"`
+	Currency         string    `json:"currency"`
+	OccurredOn       string    `json:"occurredOn"`
+	Description      string    `json:"description"`
+	ExpenseID        *string   `json:"expenseId"`
+	PlanID           *string   `json:"planId"`
+	ContributionID   *string   `json:"contributionId"`
+	TransferID       *string   `json:"transferId"`
+	CounterAccountID *string   `json:"counterAccountId"`
+	ClientID         *string   `json:"clientId"`
+	CreatedBy        *string   `json:"createdBy"`
+	CreatedAt        time.Time `json:"createdAt"`
+}
+
+func financeAccountOut(a finance.Account) financeAccountWire {
+	return financeAccountWire{
+		ID: a.ID, WorkspaceID: a.WorkspaceID, Name: a.Name, Type: a.Type,
+		Currency: a.Currency, OpeningBalanceMinor: a.OpeningBalanceMinor,
+		BalanceMinor: a.BalanceMinor, CreditLimitMinor: a.CreditLimitMinor,
+		StatementDay: a.StatementDay, DueDay: a.DueDay,
+		InterestRateBPS: a.InterestRateBPS, ArchivedAt: a.ArchivedAt,
+		Version: a.Version, CreatedAt: a.CreatedAt,
+	}
+}
+
+func financeLedgerOut(e finance.LedgerEntry) financeLedgerWire {
+	return financeLedgerWire{
+		ID: e.ID, WorkspaceID: e.WorkspaceID, AccountID: e.AccountID, Kind: e.Kind,
+		AmountMinor: e.AmountMinor, Currency: e.Currency, OccurredOn: planDate(e.OccurredOn),
+		Description: e.Description, ExpenseID: e.ExpenseID, PlanID: e.PlanID,
+		ContributionID: e.ContributionID, TransferID: e.TransferID,
+		CounterAccountID: e.CounterAccountID, ClientID: e.ClientID,
+		CreatedBy: e.CreatedBy, CreatedAt: e.CreatedAt,
+	}
+}
+
+func (h *Handler) financeListAccounts(w http.ResponseWriter, r *http.Request) {
+	principal, ok := financePrincipal(w, r)
+	if !ok {
+		return
+	}
+	accounts, err := h.finance.ListAccounts(r.Context(), principal, chi.URLParam(r, "id"))
+	if err != nil {
+		h.financeFail(w, r, err)
+		return
+	}
+	out := make([]financeAccountWire, len(accounts))
+	for i, account := range accounts {
+		out[i] = financeAccountOut(account)
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"accounts": out})
+}
+
+func (h *Handler) financeCreateAccount(w http.ResponseWriter, r *http.Request) {
+	principal, ok := financePrincipal(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		Name                string `json:"name"`
+		Type                string `json:"type"`
+		Currency            string `json:"currency"`
+		OpeningBalanceMinor int64  `json:"openingBalanceMinor"`
+		CreditLimitMinor    *int64 `json:"creditLimitMinor"`
+		StatementDay        *int   `json:"statementDay"`
+		DueDay              *int   `json:"dueDay"`
+		InterestRateBPS     *int   `json:"interestRateBps"`
+	}
+	if !decodeFinanceBody(w, r, &body) {
+		return
+	}
+	account, err := h.finance.CreateAccount(r.Context(), principal, chi.URLParam(r, "id"),
+		finance.AccountInput{Name: body.Name, Type: body.Type, Currency: body.Currency,
+			OpeningBalanceMinor: body.OpeningBalanceMinor, CreditLimitMinor: body.CreditLimitMinor,
+			StatementDay: body.StatementDay, DueDay: body.DueDay, InterestRateBPS: body.InterestRateBPS})
+	if err != nil {
+		h.financeFail(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusCreated, map[string]any{"account": financeAccountOut(account)})
+}
+
+func (h *Handler) financeGetAccount(w http.ResponseWriter, r *http.Request) {
+	principal, ok := financePrincipal(w, r)
+	if !ok {
+		return
+	}
+	account, err := h.finance.GetAccount(r.Context(), principal, chi.URLParam(r, "id"))
+	if err != nil {
+		h.financeFail(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"account": financeAccountOut(account)})
+}
+
+func (h *Handler) financeUpdateAccount(w http.ResponseWriter, r *http.Request) {
+	principal, ok := financePrincipal(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		Name                *string `json:"name"`
+		OpeningBalanceMinor *int64  `json:"openingBalanceMinor"`
+		CreditLimitMinor    *int64  `json:"creditLimitMinor"`
+		StatementDay        *int    `json:"statementDay"`
+		DueDay              *int    `json:"dueDay"`
+		InterestRateBPS     *int    `json:"interestRateBps"`
+		Archived            *bool   `json:"archived"`
+		ExpectedVersion     int     `json:"expectedVersion"`
+	}
+	if !decodeFinanceBody(w, r, &body) {
+		return
+	}
+	expected, ok := financeExpectedVersion(w, r, body.ExpectedVersion)
+	if !ok {
+		return
+	}
+	account, err := h.finance.UpdateAccount(r.Context(), principal, chi.URLParam(r, "id"),
+		finance.AccountPatch{Name: body.Name, OpeningBalanceMinor: body.OpeningBalanceMinor,
+			CreditLimitMinor: body.CreditLimitMinor, StatementDay: body.StatementDay,
+			DueDay: body.DueDay, InterestRateBPS: body.InterestRateBPS, Archived: body.Archived},
+		expected)
+	if err != nil {
+		h.financeFail(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"account": financeAccountOut(account)})
+}
+
+func (h *Handler) financeListLedger(w http.ResponseWriter, r *http.Request) {
+	principal, ok := financePrincipal(w, r)
+	if !ok {
+		return
+	}
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	page, err := h.finance.ListLedger(r.Context(), principal, chi.URLParam(r, "id"),
+		r.URL.Query().Get("account"), r.URL.Query().Get("kind"),
+		r.URL.Query().Get("from"), r.URL.Query().Get("to"),
+		r.URL.Query().Get("cursor"), limit)
+	if err != nil {
+		h.financeFail(w, r, err)
+		return
+	}
+	out := make([]financeLedgerWire, len(page.Entries))
+	for i, entry := range page.Entries {
+		out[i] = financeLedgerOut(entry)
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"entries": out, "nextCursor": page.NextCursor})
+}
+
+func (h *Handler) financeListIncome(w http.ResponseWriter, r *http.Request) {
+	principal, ok := financePrincipal(w, r)
+	if !ok {
+		return
+	}
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	page, err := h.finance.ListLedger(r.Context(), principal, chi.URLParam(r, "id"),
+		r.URL.Query().Get("account"), finance.LedgerIncome,
+		r.URL.Query().Get("from"), r.URL.Query().Get("to"),
+		r.URL.Query().Get("cursor"), limit)
+	if err != nil {
+		h.financeFail(w, r, err)
+		return
+	}
+	out := make([]financeLedgerWire, len(page.Entries))
+	for i, entry := range page.Entries {
+		out[i] = financeLedgerOut(entry)
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"entries": out, "nextCursor": page.NextCursor})
+}
+
+func (h *Handler) financePostIncome(w http.ResponseWriter, r *http.Request) {
+	principal, ok := financePrincipal(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		AccountID   string `json:"accountId"`
+		AmountMinor int64  `json:"amountMinor"`
+		OccurredOn  string `json:"occurredOn"`
+		Description string `json:"description"`
+		ClientID    string `json:"clientId"`
+	}
+	if !decodeFinanceBody(w, r, &body) {
+		return
+	}
+	entry, replayed, err := h.finance.PostIncome(r.Context(), principal, chi.URLParam(r, "id"),
+		body.AccountID, body.AmountMinor, body.OccurredOn, body.Description, body.ClientID)
+	if err != nil {
+		h.financeFail(w, r, err)
+		return
+	}
+	status := http.StatusCreated
+	if replayed {
+		status = http.StatusOK
+	}
+	httpx.WriteJSON(w, status, map[string]any{"entry": financeLedgerOut(entry), "replayed": replayed})
+}
+
+func (h *Handler) financePostTransfer(w http.ResponseWriter, r *http.Request) {
+	principal, ok := financePrincipal(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		FromAccountID string `json:"fromAccountId"`
+		ToAccountID   string `json:"toAccountId"`
+		AmountMinor   int64  `json:"amountMinor"`
+		OccurredOn    string `json:"occurredOn"`
+		Description   string `json:"description"`
+		ClientID      string `json:"clientId"`
+	}
+	if !decodeFinanceBody(w, r, &body) {
+		return
+	}
+	result, replayed, err := h.finance.PostTransfer(r.Context(), principal, chi.URLParam(r, "id"),
+		body.FromAccountID, body.ToAccountID, body.AmountMinor, body.OccurredOn,
+		body.Description, body.ClientID)
+	if err != nil {
+		h.financeFail(w, r, err)
+		return
+	}
+	out := make([]financeLedgerWire, len(result.Out))
+	for i, entry := range result.Out {
+		out[i] = financeLedgerOut(entry)
+	}
+	status := http.StatusCreated
+	if replayed {
+		status = http.StatusOK
+	}
+	httpx.WriteJSON(w, status, map[string]any{"entries": out, "replayed": replayed})
+}
+
+func (h *Handler) financePostDebtPayment(w http.ResponseWriter, r *http.Request) {
+	principal, ok := financePrincipal(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		SourceAccountID    string `json:"sourceAccountId"`
+		LiabilityAccountID string `json:"liabilityAccountId"`
+		PrincipalMinor     int64  `json:"principalMinor"`
+		InterestMinor      int64  `json:"interestMinor"`
+		OccurredOn         string `json:"occurredOn"`
+		Description        string `json:"description"`
+		ClientID           string `json:"clientId"`
+	}
+	if !decodeFinanceBody(w, r, &body) {
+		return
+	}
+	result, replayed, err := h.finance.PostDebtPayment(r.Context(), principal, chi.URLParam(r, "id"),
+		body.SourceAccountID, body.LiabilityAccountID, body.PrincipalMinor,
+		body.InterestMinor, body.OccurredOn, body.Description, body.ClientID)
+	if err != nil {
+		h.financeFail(w, r, err)
+		return
+	}
+	out := make([]financeLedgerWire, len(result.Out))
+	for i, entry := range result.Out {
+		out[i] = financeLedgerOut(entry)
+	}
+	status := http.StatusCreated
+	if replayed {
+		status = http.StatusOK
+	}
+	httpx.WriteJSON(w, status, map[string]any{"entries": out, "replayed": replayed})
 }
