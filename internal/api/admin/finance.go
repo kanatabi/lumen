@@ -40,7 +40,7 @@ const (
 	// FinanceRouteCount is the number of routes mountFinance registers. The
 	// composition root logs it; finance_test.go walks the mount and keeps
 	// this number honest.
-	FinanceRouteCount = 41
+	FinanceRouteCount = 47
 )
 
 // financeService is the module surface this package needs. It is an
@@ -92,6 +92,13 @@ type financeService interface {
 	PostTransfer(ctx context.Context, principal finance.Principal, workspaceID, fromID, toID string, amount int64, occurredOn, description, clientID string) (finance.TransferResult, bool, error)
 	PostDebtPayment(ctx context.Context, principal finance.Principal, workspaceID, sourceID, liabilityID string, principalMinor, interestMinor int64, occurredOn, description, clientID string) (finance.TransferResult, bool, error)
 	ListLedger(ctx context.Context, principal finance.Principal, workspaceID, accountID, kind, from, to, cursor string, limit int) (finance.LedgerPage, error)
+
+	ListExpenses(ctx context.Context, principal finance.Principal, workspaceID, planID, periodID, categoryID, accountID, query, from, to, cursor string, limit int) ([]finance.Expense, string, error)
+	ListPeriodExpenses(ctx context.Context, principal finance.Principal, periodID, query, cursor string, limit int) ([]finance.Expense, string, error)
+	GetExpense(ctx context.Context, principal finance.Principal, expenseID string) (finance.Expense, error)
+	CreateExpense(ctx context.Context, principal finance.Principal, input finance.ExpenseInput) (finance.Expense, bool, error)
+	UpdateExpense(ctx context.Context, principal finance.Principal, expenseID string, patch finance.ExpensePatch, expectedVersion int) (finance.Expense, error)
+	DeleteExpense(ctx context.Context, principal finance.Principal, expenseID string, expectedVersion int) error
 }
 
 // EnableFinance mounts the finance application on the cms plane. A nil
@@ -191,6 +198,20 @@ func (h *Handler) mountFinance(r chi.Router) {
 		Post("/finance/v1/workspaces/{id}/transfers", h.financePostTransfer)
 	r.With(h.requireScope(scopes.FinanceExpenseWrite)).
 		Post("/finance/v1/workspaces/{id}/debt-payments", h.financePostDebtPayment)
+
+	// M4: expenses and baskets.
+	r.With(h.requireAnyScope(finance.ReadScopes()...)).
+		Get("/finance/v1/workspaces/{id}/expenses", h.financeListExpenses)
+	r.With(h.requireAnyScope(finance.ReadScopes()...)).
+		Get("/finance/v1/periods/{id}/expenses", h.financeListPeriodExpenses)
+	r.With(h.requireScope(scopes.FinanceExpenseWrite)).
+		Post("/finance/v1/expenses", h.financeCreateExpense)
+	r.With(h.requireAnyScope(finance.ReadScopes()...)).
+		Get("/finance/v1/expenses/{id}", h.financeGetExpense)
+	r.With(h.requireScope(scopes.FinanceExpenseWrite)).
+		Patch("/finance/v1/expenses/{id}", h.financeUpdateExpense)
+	r.With(h.requireScope(scopes.FinanceExpenseWrite)).
+		Delete("/finance/v1/expenses/{id}", h.financeDeleteExpense)
 }
 
 // financeMeta answers the API root: app, version, default currency. It is
@@ -1398,4 +1419,215 @@ func (h *Handler) financePostDebtPayment(w http.ResponseWriter, r *http.Request)
 		status = http.StatusOK
 	}
 	httpx.WriteJSON(w, status, map[string]any{"entries": out, "replayed": replayed})
+}
+
+// ---- M4 wire shapes ----
+
+type financeExpenseItemWire struct {
+	ID             string  `json:"id"`
+	ExpenseID      string  `json:"expenseId"`
+	CategoryID     string  `json:"categoryId"`
+	Name           string  `json:"name"`
+	Barcode        *string `json:"barcode"`
+	Quantity       float64 `json:"quantity"`
+	UnitPriceMinor int64   `json:"unitPriceMinor"`
+	AmountMinor    int64   `json:"amountMinor"`
+	SortOrder      int     `json:"sortOrder"`
+	CategoryName   string  `json:"categoryName"`
+}
+
+type financeExpenseWire struct {
+	ID                string                   `json:"id"`
+	WorkspaceID       string                   `json:"workspaceId"`
+	PlanID            string                   `json:"planId"`
+	PeriodID          string                   `json:"periodId"`
+	AccountID         string                   `json:"accountId"`
+	PrimaryCategoryID string                   `json:"primaryCategoryId"`
+	Description       string                   `json:"description"`
+	TotalMinor        int64                    `json:"totalMinor"`
+	ItemCount         int                      `json:"itemCount"`
+	Currency          string                   `json:"currency"`
+	OccurredOn        string                   `json:"occurredOn"`
+	ClientID          *string                  `json:"clientId"`
+	CreatedBy         *string                  `json:"createdBy"`
+	Version           int                      `json:"version"`
+	CreatedAt         time.Time                `json:"createdAt"`
+	UpdatedAt         time.Time                `json:"updatedAt"`
+	PlanName          string                   `json:"planName"`
+	PrimaryCategory   string                   `json:"primaryCategory"`
+	AccountName       string                   `json:"accountName"`
+	Items             []financeExpenseItemWire `json:"items"`
+}
+
+func financeExpenseOut(e finance.Expense) financeExpenseWire {
+	items := make([]financeExpenseItemWire, len(e.Items))
+	for i, item := range e.Items {
+		items[i] = financeExpenseItemWire{
+			ID: item.ID, ExpenseID: item.ExpenseID, CategoryID: item.CategoryID,
+			Name: item.Name, Barcode: item.Barcode, Quantity: item.Quantity,
+			UnitPriceMinor: item.UnitPriceMinor, AmountMinor: item.AmountMinor,
+			SortOrder: item.SortOrder, CategoryName: item.CategoryName,
+		}
+	}
+	return financeExpenseWire{
+		ID: e.ID, WorkspaceID: e.WorkspaceID, PlanID: e.PlanID, PeriodID: e.PeriodID,
+		AccountID: e.AccountID, PrimaryCategoryID: e.PrimaryCategoryID,
+		Description: e.Description, TotalMinor: e.TotalMinor, ItemCount: e.ItemCount, Currency: e.Currency,
+		OccurredOn: planDate(e.OccurredOn), ClientID: e.ClientID, CreatedBy: e.CreatedBy,
+		Version: e.Version, CreatedAt: e.CreatedAt, UpdatedAt: e.UpdatedAt,
+		PlanName: e.PlanName, PrimaryCategory: e.PrimaryCategory, AccountName: e.AccountName,
+		Items: items,
+	}
+}
+
+func financeExpenseItemsIn(items []financeExpenseItemInput) []finance.ExpenseItemInput {
+	out := make([]finance.ExpenseItemInput, len(items))
+	for i, item := range items {
+		out[i] = finance.ExpenseItemInput{CategoryID: item.CategoryID, Name: item.Name,
+			Barcode: item.Barcode, Quantity: item.Quantity, UnitPriceMinor: item.UnitPriceMinor}
+	}
+	return out
+}
+
+type financeExpenseItemInput struct {
+	CategoryID     string  `json:"categoryId"`
+	Name           string  `json:"name"`
+	Barcode        string  `json:"barcode"`
+	Quantity       float64 `json:"quantity"`
+	UnitPriceMinor int64   `json:"unitPriceMinor"`
+}
+
+func (h *Handler) financeListExpenses(w http.ResponseWriter, r *http.Request) {
+	principal, ok := financePrincipal(w, r)
+	if !ok {
+		return
+	}
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	expenses, next, err := h.finance.ListExpenses(r.Context(), principal, chi.URLParam(r, "id"),
+		r.URL.Query().Get("plan"), r.URL.Query().Get("period"),
+		r.URL.Query().Get("category"), r.URL.Query().Get("account"),
+		r.URL.Query().Get("q"), r.URL.Query().Get("from"), r.URL.Query().Get("to"),
+		r.URL.Query().Get("cursor"), limit)
+	if err != nil {
+		h.financeFail(w, r, err)
+		return
+	}
+	out := make([]financeExpenseWire, len(expenses))
+	for i, expense := range expenses {
+		out[i] = financeExpenseOut(expense)
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"expenses": out, "nextCursor": next})
+}
+
+func (h *Handler) financeListPeriodExpenses(w http.ResponseWriter, r *http.Request) {
+	principal, ok := financePrincipal(w, r)
+	if !ok {
+		return
+	}
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	expenses, next, err := h.finance.ListPeriodExpenses(r.Context(), principal, chi.URLParam(r, "id"),
+		r.URL.Query().Get("q"), r.URL.Query().Get("cursor"), limit)
+	if err != nil {
+		h.financeFail(w, r, err)
+		return
+	}
+	out := make([]financeExpenseWire, len(expenses))
+	for i, expense := range expenses {
+		out[i] = financeExpenseOut(expense)
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"expenses": out, "nextCursor": next})
+}
+
+func (h *Handler) financeCreateExpense(w http.ResponseWriter, r *http.Request) {
+	principal, ok := financePrincipal(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		PlanID      string                    `json:"planId"`
+		AccountID   string                    `json:"accountId"`
+		Description string                    `json:"description"`
+		OccurredOn  string                    `json:"occurredOn"`
+		ClientID    string                    `json:"clientId"`
+		Items       []financeExpenseItemInput `json:"items"`
+	}
+	if !decodeFinanceBody(w, r, &body) {
+		return
+	}
+	expense, replayed, err := h.finance.CreateExpense(r.Context(), principal,
+		finance.ExpenseInput{PlanID: body.PlanID, AccountID: body.AccountID,
+			Description: body.Description, OccurredOn: body.OccurredOn, ClientID: body.ClientID,
+			Items: financeExpenseItemsIn(body.Items)})
+	if err != nil {
+		h.financeFail(w, r, err)
+		return
+	}
+	status := http.StatusCreated
+	if replayed {
+		status = http.StatusOK
+	}
+	httpx.WriteJSON(w, status, map[string]any{"expense": financeExpenseOut(expense), "replayed": replayed})
+}
+
+func (h *Handler) financeGetExpense(w http.ResponseWriter, r *http.Request) {
+	principal, ok := financePrincipal(w, r)
+	if !ok {
+		return
+	}
+	expense, err := h.finance.GetExpense(r.Context(), principal, chi.URLParam(r, "id"))
+	if err != nil {
+		h.financeFail(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"expense": financeExpenseOut(expense)})
+}
+
+func (h *Handler) financeUpdateExpense(w http.ResponseWriter, r *http.Request) {
+	principal, ok := financePrincipal(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		Description     *string                    `json:"description"`
+		AccountID       *string                    `json:"accountId"`
+		OccurredOn      *string                    `json:"occurredOn"`
+		Items           *[]financeExpenseItemInput `json:"items"`
+		ExpectedVersion int                        `json:"expectedVersion"`
+	}
+	if !decodeFinanceBody(w, r, &body) {
+		return
+	}
+	expected, ok := financeExpectedVersion(w, r, body.ExpectedVersion)
+	if !ok {
+		return
+	}
+	var items *[]finance.ExpenseItemInput
+	if body.Items != nil {
+		converted := financeExpenseItemsIn(*body.Items)
+		items = &converted
+	}
+	expense, err := h.finance.UpdateExpense(r.Context(), principal, chi.URLParam(r, "id"),
+		finance.ExpensePatch{Description: body.Description,
+			AccountID: body.AccountID, OccurredOn: body.OccurredOn, Items: items}, expected)
+	if err != nil {
+		h.financeFail(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"expense": financeExpenseOut(expense)})
+}
+
+func (h *Handler) financeDeleteExpense(w http.ResponseWriter, r *http.Request) {
+	principal, ok := financePrincipal(w, r)
+	if !ok {
+		return
+	}
+	expected, ok := financeExpectedVersion(w, r, 0)
+	if !ok {
+		return
+	}
+	if err := h.finance.DeleteExpense(r.Context(), principal, chi.URLParam(r, "id"), expected); err != nil {
+		h.financeFail(w, r, err)
+		return
+	}
+	financeNoContent(w)
 }

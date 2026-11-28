@@ -61,6 +61,12 @@ func canonicalUUID(id string) (string, error) {
 }
 
 func lockAccounts(ctx context.Context, tx pgx.Tx, workspaceID string, ids ...string) (map[string]Account, error) {
+	return lockAccountsAllow(ctx, tx, workspaceID, "", ids...)
+}
+
+// lockAccountsAllow lets one account be archived (an unchanged reference on
+// an existing expense) while still locking every row in UUID order.
+func lockAccountsAllow(ctx context.Context, tx pgx.Tx, workspaceID, allowedArchivedID string, ids ...string) (map[string]Account, error) {
 	ordered := make([]string, 0, len(ids))
 	for _, id := range ids {
 		canonical, err := canonicalUUID(id)
@@ -78,8 +84,9 @@ func lockAccounts(ctx context.Context, tx pgx.Tx, workspaceID string, ids ...str
 		a, err := accountRow(tx.QueryRow(ctx, `
 			SELECT `+accountColumns+`
 			  FROM finance_accounts a
-			 WHERE a.id = $1::uuid AND a.workspace_id = $2::uuid AND a.archived_at IS NULL
-			   FOR UPDATE OF a`, id, workspaceID))
+			 WHERE a.id = $1::uuid AND a.workspace_id = $2::uuid
+			   AND (a.archived_at IS NULL OR a.id = $3::uuid)
+			   FOR UPDATE OF a`, id, workspaceID, nullableUUID(allowedArchivedID)))
 		if err != nil {
 			return nil, err
 		}
@@ -180,8 +187,8 @@ func (s *Store) PostIncome(ctx context.Context, workspaceID, userID, accountID s
 	return e, nil
 }
 
-// PostExpenseEntry is the M4 seam: one negative entry on the payment account.
-// The service layer wraps it once expenses land.
+// PostExpenseEntry is the M4 seam: one negative entry on the payment account,
+// called inside the expense transaction with the caller's actor.
 func (s *Store) PostExpenseEntry(ctx context.Context, tx pgx.Tx, workspaceID, accountID string, amount int64, occurredOn time.Time, description string, expenseID, planID, createdBy *string) (LedgerEntry, error) {
 	if amount <= 0 {
 		return LedgerEntry{}, fmt.Errorf("%w: expense must be positive", ErrInvalid)

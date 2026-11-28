@@ -164,6 +164,12 @@ var Matrix = []MatrixRow{
 	{"POST", "/admin/finance/v1/workspaces/{id}/income", false, true},
 	{"POST", "/admin/finance/v1/workspaces/{id}/transfers", false, true},
 	{"POST", "/admin/finance/v1/workspaces/{id}/debt-payments", false, true},
+	{"GET", "/admin/finance/v1/workspaces/{id}/expenses", false, true},
+	{"GET", "/admin/finance/v1/periods/{id}/expenses", false, true},
+	{"POST", "/admin/finance/v1/expenses", false, true},
+	{"GET", "/admin/finance/v1/expenses/{id}", false, true},
+	{"PATCH", "/admin/finance/v1/expenses/{id}", false, true},
+	{"DELETE", "/admin/finance/v1/expenses/{id}", false, true},
 
 	// ---- CONTENT PLANE (cms only): the §1 reads ----
 	{"GET", "/api/posts", false, true},

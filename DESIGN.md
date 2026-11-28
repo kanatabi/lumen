@@ -593,6 +593,17 @@ reconciliation invariant. The API exposes accounts, a keyset ledger, income,
 transfers and debt payments; M4 will reuse `PostExpenseEntry` for basket
 expenses.
 
+**M4 expenses/baskets:** one basket purchase is `finance_expenses` plus
+`finance_expense_items`; the server computes `amount = round(quantity × unit
+price)` and `total = sum(items)`, and every item category must belong to the
+expense's plan. Create/update/delete writes the header, items and the single
+negative ledger entry with the balance projection in one transaction; the plan
+and period are immutable, while a date change moves the period within the same
+plan. Delete is soft and reverses the ledger/balance. Creating with a `clientId`
+replays the existing basket (200). List reads are keyset-paginated and filter by
+plan/period/category/account/text/date; the period slice is a thin wrapper over
+the workspace query. M4 reuses the M3 `PostExpenseEntry` seam.
+
 **Notifications are estate-generic (2026-11-27).** One row per user: a
 plain-text title, a SANITIZED inline-HTML body (sanitized on write, and
 again by the portal on render), a JSONB payload whose `url`, when

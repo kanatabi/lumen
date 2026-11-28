@@ -330,6 +330,58 @@ func (f *fakeFinance) ListLedger(context.Context, finance.Principal, string, str
 	}}, nil
 }
 
+func (f *fakeFinance) ListExpenses(context.Context, finance.Principal, string, string, string, string, string, string, string, string, string, int) ([]finance.Expense, string, error) {
+	if f.err != nil {
+		return nil, "", f.err
+	}
+	return []finance.Expense{{ID: "e-1", WorkspaceID: "ws-1", PlanID: "p-1", PeriodID: "per-1",
+		Description: "Basket", TotalMinor: 100, Currency: "IDR", Version: 1}}, "", nil
+}
+
+func (f *fakeFinance) ListPeriodExpenses(context.Context, finance.Principal, string, string, string, int) ([]finance.Expense, string, error) {
+	if f.err != nil {
+		return nil, "", f.err
+	}
+	return []finance.Expense{{ID: "e-1", WorkspaceID: "ws-1", PlanID: "p-1", PeriodID: "per-1",
+		Description: "Basket", TotalMinor: 100, Currency: "IDR", Version: 1}}, "", nil
+}
+
+func (f *fakeFinance) GetExpense(context.Context, finance.Principal, string) (finance.Expense, error) {
+	if f.err != nil {
+		return finance.Expense{}, f.err
+	}
+	return finance.Expense{ID: "e-1", WorkspaceID: "ws-1", PlanID: "p-1", PeriodID: "per-1",
+		Description: "Basket", TotalMinor: 100, Currency: "IDR", Version: 1}, nil
+}
+
+func (f *fakeFinance) CreateExpense(_ context.Context, _ finance.Principal, input finance.ExpenseInput) (finance.Expense, bool, error) {
+	if f.err != nil {
+		return finance.Expense{}, false, f.err
+	}
+	var total int64
+	for _, item := range input.Items {
+		total += int64(item.Quantity) * item.UnitPriceMinor
+	}
+	return finance.Expense{ID: "e-1", WorkspaceID: "ws-1", PlanID: input.PlanID,
+		Description: input.Description, TotalMinor: total, Currency: "IDR", Version: 1}, f.replayed, nil
+}
+
+func (f *fakeFinance) UpdateExpense(_ context.Context, _ finance.Principal, _ string, patch finance.ExpensePatch, _ int) (finance.Expense, error) {
+	if f.err != nil {
+		return finance.Expense{}, f.err
+	}
+	description := "Basket"
+	if patch.Description != nil {
+		description = *patch.Description
+	}
+	return finance.Expense{ID: "e-1", WorkspaceID: "ws-1", PlanID: "p-1", PeriodID: "per-1",
+		Description: description, TotalMinor: 100, Currency: "IDR", Version: 2}, nil
+}
+
+func (f *fakeFinance) DeleteExpense(context.Context, finance.Principal, string, int) error {
+	return f.err
+}
+
 // financeScopeRouter mounts the REAL finance group behind a principal
 // injector. The scope gate is applied by mountFinance itself, so these tests
 // fail if the production door is removed or weakened.
