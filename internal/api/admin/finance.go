@@ -40,7 +40,7 @@ const (
 	// FinanceRouteCount is the number of routes mountFinance registers. The
 	// composition root logs it; finance_test.go walks the mount and keeps
 	// this number honest.
-	FinanceRouteCount = 55
+	FinanceRouteCount = 57
 )
 
 // financeService is the module surface this package needs. It is an
@@ -108,6 +108,8 @@ type financeService interface {
 	ConfirmContribution(ctx context.Context, principal finance.Principal, contributionID string) (finance.Contribution, error)
 	SkipContribution(ctx context.Context, principal finance.Principal, contributionID string) (finance.Contribution, error)
 	WorkspaceOverview(ctx context.Context, principal finance.Principal, workspaceID string) (finance.WorkspaceOverview, error)
+	PlanAnalysis(ctx context.Context, principal finance.Principal, planID, periodID string) (finance.PlanAnalysis, error)
+	WorkspaceAnalysis(ctx context.Context, principal finance.Principal, workspaceID string) (finance.WorkspaceAnalysis, error)
 }
 
 // EnableFinance mounts the finance application on the cms plane. A nil
@@ -239,6 +241,12 @@ func (h *Handler) mountFinance(r chi.Router) {
 		Post("/finance/v1/contributions/{id}/skip", h.financeSkipContribution)
 	r.With(h.requireAnyScope(finance.ReadScopes()...)).
 		Get("/finance/v1/workspaces/{id}/overview", h.financeWorkspaceOverview)
+
+	// M6: analysis (accrual and cash are separate read models).
+	r.With(h.requireAnyScope(scopes.FinanceRead, scopes.FinanceAnalysisRead)).
+		Get("/finance/v1/plans/{id}/analysis", h.financePlanAnalysis)
+	r.With(h.requireAnyScope(scopes.FinanceRead, scopes.FinanceAnalysisRead)).
+		Get("/finance/v1/workspaces/{id}/analysis", h.financeWorkspaceAnalysis)
 }
 
 // financeMeta answers the API root: app, version, default currency. It is
@@ -1951,5 +1959,242 @@ func (h *Handler) financeWorkspaceOverview(w http.ResponseWriter, r *http.Reques
 		Currency: overview.Currency, Timezone: overview.Timezone, Month: overview.Month,
 		ExpectedMinor: overview.ExpectedMinor, ActualMinor: overview.ActualMinor,
 		ActiveLinks: overview.ActiveLinks, Plans: plans,
+	}})
+}
+
+// ---- M6 analysis wire shapes ----
+
+type financeAccrualWire struct {
+	PlannedIncome   int64 `json:"plannedIncomeMinor"`
+	ExpenseBudget   int64 `json:"expenseBudgetMinor"`
+	Spent           int64 `json:"spentMinor"`
+	BudgetRemaining int64 `json:"budgetRemainingMinor"`
+	Allocated       int64 `json:"allocatedMinor"`
+	Unallocated     int64 `json:"unallocatedMinor"`
+	PlannedSavings  int64 `json:"plannedSavingsMinor"`
+	Funded          int64 `json:"fundedMinor"`
+	SavingsExpected int64 `json:"savingsExpectedMinor"`
+	DebtCommitments int64 `json:"debtCommitmentsMinor"`
+}
+
+type financeCashWire struct {
+	CashAvailable int64 `json:"cashAvailableMinor"`
+	CardDue       int64 `json:"cardDueMinor"`
+	LoanDue       int64 `json:"loanDueMinor"`
+	DebtDue       int64 `json:"debtDueMinor"`
+	CashAfterDebt int64 `json:"cashAfterDebtMinor"`
+}
+
+type financeIncomeWire struct {
+	Earned              int64 `json:"earnedMinor"`
+	MemberContributions int64 `json:"memberContributionsMinor"`
+}
+
+type financeSavingsWire struct {
+	Funded          int64 `json:"fundedMinor"`
+	Expected        int64 `json:"expectedMinor"`
+	ProgressPercent int   `json:"progressPercent"`
+}
+
+type financeCategoryAnalysisWire struct {
+	CategoryID  string `json:"categoryId"`
+	Name        string `json:"name"`
+	BudgetMinor int64  `json:"budgetMinor"`
+	SpentMinor  int64  `json:"spentMinor"`
+	Remaining   int64  `json:"remainingMinor"`
+	Unbudgeted  bool   `json:"unbudgeted"`
+}
+
+type financePaceWire struct {
+	DayOfPeriod   int   `json:"dayOfPeriod"`
+	DaysInPeriod  int   `json:"daysInPeriod"`
+	ExpectedSpent int64 `json:"expectedSpentMinor"`
+	Variance      int64 `json:"varianceMinor"`
+}
+
+type financePeriodComparisonWire struct {
+	PeriodID        string `json:"periodId"`
+	StartsOn        string `json:"startsOn"`
+	EndsOn          string `json:"endsOn"`
+	ExpenseBudget   int64  `json:"expenseBudgetMinor"`
+	Spent           int64  `json:"spentMinor"`
+	BudgetRemaining int64  `json:"budgetRemainingMinor"`
+}
+
+type financeLoanInstallmentWire struct {
+	Number    int   `json:"number"`
+	Opening   int64 `json:"openingMinor"`
+	Payment   int64 `json:"paymentMinor"`
+	Principal int64 `json:"principalMinor"`
+	Interest  int64 `json:"interestMinor"`
+	Closing   int64 `json:"closingMinor"`
+}
+
+type financeLoanAnalysisWire struct {
+	AccountID       string                       `json:"accountId"`
+	Name            string                       `json:"name"`
+	Outstanding     int64                        `json:"outstandingMinor"`
+	RateBPS         int                          `json:"rateBps"`
+	Payment         int64                        `json:"paymentMinor"`
+	MonthsRemaining *int                         `json:"monthsRemaining"`
+	Truncated       bool                         `json:"truncated"`
+	Schedule        []financeLoanInstallmentWire `json:"schedule"`
+}
+
+type financePlanAnalysisWire struct {
+	PlanID      string                        `json:"planId"`
+	PlanName    string                        `json:"planName"`
+	WorkspaceID string                        `json:"workspaceId"`
+	Currency    string                        `json:"currency"`
+	Period      financePeriodWire             `json:"period"`
+	Accrual     financeAccrualWire            `json:"accrual"`
+	Cash        financeCashWire               `json:"cash"`
+	Income      financeIncomeWire             `json:"income"`
+	Savings     financeSavingsWire            `json:"savings"`
+	Categories  []financeCategoryAnalysisWire `json:"categories"`
+	Pace        financePaceWire               `json:"pace"`
+	// No omitempty: the TS contract is `previous: X | null`, and a missing
+	// key is not that shape. Always emit the key (null when there is no
+	// preceding period).
+	Previous *financePeriodComparisonWire `json:"previous"`
+	Loans    []financeLoanAnalysisWire    `json:"loans"`
+}
+
+type financeWorkspacePlanWire struct {
+	PlanID          string `json:"planId"`
+	Name            string `json:"name"`
+	PeriodID        string `json:"periodId"`
+	PeriodStartsOn  string `json:"periodStartsOn"`
+	PeriodEndsOn    string `json:"periodEndsOn"`
+	PlannedIncome   int64  `json:"plannedIncomeMinor"`
+	ExpenseBudget   int64  `json:"expenseBudgetMinor"`
+	DebtCommitments int64  `json:"debtCommitmentsMinor"`
+	Spent           int64  `json:"spentMinor"`
+	BudgetRemaining int64  `json:"budgetRemainingMinor"`
+	Allocated       int64  `json:"allocatedMinor"`
+	Unallocated     int64  `json:"unallocatedMinor"`
+	PlannedSavings  int64  `json:"plannedSavingsMinor"`
+	Funded          int64  `json:"fundedMinor"`
+	SavingsExpected int64  `json:"savingsExpectedMinor"`
+}
+
+type financeWorkspaceAnalysisWire struct {
+	WorkspaceID       string                     `json:"workspaceId"`
+	WorkspaceName     string                     `json:"workspaceName"`
+	Currency          string                     `json:"currency"`
+	Month             string                     `json:"month"`
+	Cash              financeCashWire            `json:"cash"`
+	Income            financeIncomeWire          `json:"income"`
+	Savings           financeSavingsWire         `json:"savings"`
+	WorkspaceExpected int64                      `json:"workspaceExpectedMinor"`
+	WorkspaceActual   int64                      `json:"workspaceActualMinor"`
+	Plans             []financeWorkspacePlanWire `json:"plans"`
+}
+
+func financePlanAnalysisOut(a finance.PlanAnalysis) financePlanAnalysisWire {
+	categories := make([]financeCategoryAnalysisWire, len(a.Categories))
+	for i, row := range a.Categories {
+		categories[i] = financeCategoryAnalysisWire{
+			CategoryID: row.CategoryID, Name: row.Name, BudgetMinor: row.BudgetMinor,
+			SpentMinor: row.SpentMinor, Remaining: row.Remaining, Unbudgeted: row.Unbudgeted,
+		}
+	}
+	loans := make([]financeLoanAnalysisWire, len(a.Loans))
+	for i, loan := range a.Loans {
+		schedule := make([]financeLoanInstallmentWire, len(loan.Schedule))
+		for j, row := range loan.Schedule {
+			schedule[j] = financeLoanInstallmentWire{
+				Number: row.Number, Opening: row.Opening, Payment: row.Payment,
+				Principal: row.Principal, Interest: row.Interest, Closing: row.Closing,
+			}
+		}
+		loans[i] = financeLoanAnalysisWire{
+			AccountID: loan.AccountID, Name: loan.Name, Outstanding: loan.Outstanding,
+			RateBPS: loan.RateBPS, Payment: loan.Payment,
+			MonthsRemaining: loan.MonthsRemaining, Truncated: loan.Truncated, Schedule: schedule,
+		}
+	}
+	var previous *financePeriodComparisonWire
+	if a.Previous != nil {
+		previous = &financePeriodComparisonWire{
+			PeriodID: a.Previous.PeriodID, StartsOn: planDate(a.Previous.StartsOn),
+			EndsOn: planDate(a.Previous.EndsOn), ExpenseBudget: a.Previous.ExpenseBudget,
+			Spent: a.Previous.Spent, BudgetRemaining: a.Previous.BudgetRemaining,
+		}
+	}
+	return financePlanAnalysisWire{
+		PlanID: a.PlanID, PlanName: a.PlanName, WorkspaceID: a.WorkspaceID,
+		Currency: a.Currency, Period: financePeriodOut(a.Period),
+		Accrual: financeAccrualWire{
+			PlannedIncome: a.Accrual.PlannedIncome, ExpenseBudget: a.Accrual.ExpenseBudget,
+			Spent: a.Accrual.Spent, BudgetRemaining: a.Accrual.BudgetRemaining,
+			Allocated: a.Accrual.Allocated, Unallocated: a.Accrual.Unallocated,
+			PlannedSavings: a.Accrual.PlannedSavings, Funded: a.Accrual.Funded,
+			SavingsExpected: a.Accrual.SavingsExpected, DebtCommitments: a.Accrual.DebtCommitments,
+		},
+		Cash: financeCashWire{
+			CashAvailable: a.Cash.CashAvailable, CardDue: a.Cash.CardDue,
+			LoanDue: a.Cash.LoanDue, DebtDue: a.Cash.DebtDue, CashAfterDebt: a.Cash.CashAfterDebt,
+		},
+		Income: financeIncomeWire{Earned: a.Income.Earned, MemberContributions: a.Income.MemberContributions},
+		Savings: financeSavingsWire{Funded: a.Savings.Funded, Expected: a.Savings.Expected,
+			ProgressPercent: a.Savings.ProgressPercent},
+		Categories: categories, Pace: financePaceWire{
+			DayOfPeriod: a.Pace.DayOfPeriod, DaysInPeriod: a.Pace.DaysInPeriod,
+			ExpectedSpent: a.Pace.ExpectedSpent, Variance: a.Pace.Variance,
+		},
+		Previous: previous, Loans: loans,
+	}
+}
+
+func (h *Handler) financePlanAnalysis(w http.ResponseWriter, r *http.Request) {
+	principal, ok := financePrincipal(w, r)
+	if !ok {
+		return
+	}
+	analysis, err := h.finance.PlanAnalysis(r.Context(), principal, chi.URLParam(r, "id"),
+		r.URL.Query().Get("period"))
+	if err != nil {
+		h.financeFail(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"analysis": financePlanAnalysisOut(analysis)})
+}
+
+func (h *Handler) financeWorkspaceAnalysis(w http.ResponseWriter, r *http.Request) {
+	principal, ok := financePrincipal(w, r)
+	if !ok {
+		return
+	}
+	analysis, err := h.finance.WorkspaceAnalysis(r.Context(), principal, chi.URLParam(r, "id"))
+	if err != nil {
+		h.financeFail(w, r, err)
+		return
+	}
+	plans := make([]financeWorkspacePlanWire, len(analysis.Plans))
+	for i, row := range analysis.Plans {
+		plans[i] = financeWorkspacePlanWire{
+			PlanID: row.PlanID, Name: row.Name, PeriodID: row.PeriodID,
+			PeriodStartsOn: planDate(row.PeriodStartsOn), PeriodEndsOn: planDate(row.PeriodEndsOn),
+			PlannedIncome: row.PlannedIncome, ExpenseBudget: row.ExpenseBudget,
+			DebtCommitments: row.DebtCommitments,
+			Spent:           row.Spent, BudgetRemaining: row.BudgetRemaining,
+			Allocated: row.Allocated, Unallocated: row.Unallocated,
+			PlannedSavings: row.PlannedSavings, Funded: row.Funded,
+			SavingsExpected: row.SavingsExpected,
+		}
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"analysis": financeWorkspaceAnalysisWire{
+		WorkspaceID: analysis.WorkspaceID, WorkspaceName: analysis.WorkspaceName,
+		Currency: analysis.Currency, Month: analysis.Month,
+		Cash: financeCashWire{CashAvailable: analysis.Cash.CashAvailable,
+			CardDue: analysis.Cash.CardDue, LoanDue: analysis.Cash.LoanDue,
+			DebtDue: analysis.Cash.DebtDue, CashAfterDebt: analysis.Cash.CashAfterDebt},
+		Income: financeIncomeWire{Earned: analysis.Income.Earned,
+			MemberContributions: analysis.Income.MemberContributions},
+		Savings: financeSavingsWire{Funded: analysis.Savings.Funded,
+			Expected: analysis.Savings.Expected, ProgressPercent: analysis.Savings.ProgressPercent},
+		WorkspaceExpected: analysis.WorkspaceExpected, WorkspaceActual: analysis.WorkspaceActual,
+		Plans: plans,
 	}})
 }

@@ -414,6 +414,14 @@ func (f *fakeFinance) WorkspaceOverview(context.Context, finance.Principal, stri
 	return finance.WorkspaceOverview{}, f.err
 }
 
+func (f *fakeFinance) PlanAnalysis(context.Context, finance.Principal, string, string) (finance.PlanAnalysis, error) {
+	return finance.PlanAnalysis{}, f.err
+}
+
+func (f *fakeFinance) WorkspaceAnalysis(context.Context, finance.Principal, string) (finance.WorkspaceAnalysis, error) {
+	return finance.WorkspaceAnalysis{}, f.err
+}
+
 // financeScopeRouter mounts the REAL finance group behind a principal
 // injector. The scope gate is applied by mountFinance itself, so these tests
 // fail if the production door is removed or weakened.
@@ -555,6 +563,11 @@ func TestFinanceRouteScopeMatrix(t *testing.T) {
 		{"confirm with contribution.write", "POST", "/admin/finance/v1/contributions/c-1/confirm", "finance:contribution.write", "", http.StatusOK},
 		{"skip with contribution.write", "POST", "/admin/finance/v1/contributions/c-1/skip", "finance:contribution.write", "", http.StatusOK},
 		{"overview needs a read", "GET", "/admin/finance/v1/workspaces/ws-1/overview", "finance:read", "", http.StatusOK},
+		{"plan analysis needs analysis.read", "GET", "/admin/finance/v1/plans/p-1/analysis", "finance:plan.read", "", http.StatusForbidden},
+		{"plan analysis with analysis.read", "GET", "/admin/finance/v1/plans/p-1/analysis", "finance:analysis.read", "", http.StatusOK},
+		{"plan analysis with broad read", "GET", "/admin/finance/v1/plans/p-1/analysis", "finance:read", "", http.StatusOK},
+		{"workspace analysis with analysis.read", "GET", "/admin/finance/v1/workspaces/ws-1/analysis", "finance:analysis.read", "", http.StatusOK},
+		{"workspace analysis with broad read", "GET", "/admin/finance/v1/workspaces/ws-1/analysis", "finance:read", "", http.StatusOK},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {

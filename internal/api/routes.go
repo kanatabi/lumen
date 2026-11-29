@@ -178,6 +178,8 @@ var Matrix = []MatrixRow{
 	{"POST", "/admin/finance/v1/contributions/{id}/confirm", false, true},
 	{"POST", "/admin/finance/v1/contributions/{id}/skip", false, true},
 	{"GET", "/admin/finance/v1/workspaces/{id}/overview", false, true},
+	{"GET", "/admin/finance/v1/plans/{id}/analysis", false, true},
+	{"GET", "/admin/finance/v1/workspaces/{id}/analysis", false, true},
 
 	// ---- CONTENT PLANE (cms only): the §1 reads ----
 	{"GET", "/api/posts", false, true},

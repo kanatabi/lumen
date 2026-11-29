@@ -631,6 +631,43 @@ Archiving a source or target plan, or a source/target workspace, pauses
 affected links immediately (incoming target-plan links included); confirm
 refuses to settle a contribution whose target plan is archived.
 
+**M6 analysis:** the read model composes Tech Spec §5.8 without a new table.
+Plan analysis returns the period's accrual (planned income, expense budget,
+spent, remaining, allocated incl. planned savings, unallocated, debt
+commitments), separate cash (asset balances, card outstanding, loan due,
+cash-after-debt), earned income vs member contributions, funded/expected
+savings, category budget-vs-actual rows (including unbudgeted spending), pace,
+the previous period (the wire key is always present, `null` when absent), and
+derived loan amortization schedules.
+
+The debt window is explicit and presence-based. Plan analysis uses exactly the
+selected period's `debt_payment` lines (summed per account); an ABSENT line
+means the outstanding balance is due, while a PRESENT zero line means nothing
+is due (zero loan due, zero payment, empty schedule). Workspace analysis sums
+the current period's `debt_payment` commitments across every active plan and
+falls back to the outstanding exactly once when no plan carries a line.
+`Cash.LoanDue` and each loan row's `Payment` are fed by the same resolved map,
+so they agree by construction; the former `max(amount)` across overlapping
+periods is gone. The resolved payment is capped at `max(outstanding, 0)`, so an
+over-commitment never pays past the debt and an overpaid loan (negative
+outstanding) owes nothing. When a payment does not cover the month's interest,
+the schedule is one honest row: true interest, no principal paid; principal is
+negative by the shortfall (`principalMinor`), and the closing balance is
+`opening + interest - payment` (negative amortization). The 600-row cap sets
+`truncated` when the balance is still positive.
+
+Workspace analysis returns current-month cash/income, workspace-contribution
+expected vs actual, workspace savings funded/expected with progress percent, and
+each active plan's current-period summary as ONE light aggregate (period,
+expense/debt budget, spent, planned+confirmed savings sourced,
+confirmed/expected targeting) — no per-plan full analysis, cash, income,
+previous-period or loan recomputation. Plan rows carry
+`plannedSavingsMinor` (and `debtCommitmentsMinor`) so `allocatedMinor` is
+reconstructable. Category rows are ordered budgeted group first, then
+unbudgeted, with highest spend first inside each group ("top categories").
+Reads require `finance:analysis.read` or broad `finance:read` plus membership;
+both routes are cms-only (`FinanceRouteCount=57`).
+
 **Notifications are estate-generic (2026-11-27).** One row per user: a
 plain-text title, a SANITIZED inline-HTML body (sanitized on write, and
 again by the portal on render), a JSONB payload whose `url`, when
