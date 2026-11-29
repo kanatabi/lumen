@@ -67,12 +67,15 @@ type BudgetLine struct {
 // Budget is the period's read model: planned income plus lines and the
 // arithmetic the budget table renders.
 type Budget struct {
-	Period        Period
-	Lines         []BudgetLine
-	PlannedIncome int64
-	Allocated     int64
-	Unallocated   int64
-	SpentMinor    int64 // filled by M4; 0 until expenses land
+	Period               Period
+	Lines                []BudgetLine
+	PlannedIncome        int64
+	Allocated            int64
+	Unallocated          int64
+	SpentMinor           int64 // filled by M4; 0 until expenses land
+	PlannedSavingsMinor  int64 // planned+confirmed contributions sourced by this period
+	FundedMinor          int64 // confirmed contributions targeting this period
+	SavingsExpectedMinor int64 // planned+confirmed contributions targeting this period
 }
 
 // PlanPatch is a PATCH's presence: nil leaves the field.

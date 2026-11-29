@@ -131,7 +131,9 @@ func (s *Store) UpdateWorkspace(ctx context.Context, workspaceID, callerID, name
 }
 
 // ArchiveWorkspace is the soft removal: the row stays, every live read
-// filters it, and future writes are refused by the same predicate.
+// filters it, and future writes are refused by the same predicate. Links
+// SOURCED or TARGETED by the workspace are paused (version bumped) and their
+// future planned rows cancelled in the same transaction.
 func (s *Store) ArchiveWorkspace(ctx context.Context, workspaceID, callerID string) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -145,6 +147,23 @@ func (s *Store) ArchiveWorkspace(ctx context.Context, workspaceID, callerID stri
 		UPDATE finance_workspaces
 		   SET archived_at = now(), version = version + 1, updated_at = now()
 		 WHERE id = $1::uuid AND archived_at IS NULL`, workspaceID); err != nil {
+		return err
+	}
+	if err := pauseLinksTx(ctx, tx, `
+		WITH candidates AS MATERIALIZED (
+			SELECT l.id
+			  FROM finance_plan_links l
+			  JOIN finance_plans sp ON sp.id = l.source_plan_id
+			 WHERE (sp.workspace_id = $1::uuid OR l.target_workspace_id = $1::uuid)
+			   AND l.status = 'active'
+			 ORDER BY l.id
+			   FOR UPDATE OF l
+		)
+		UPDATE finance_plan_links l
+		   SET status = 'paused', version = l.version + 1, updated_at = now()
+		  FROM candidates
+		 WHERE l.id = candidates.id
+		 RETURNING l.id`, workspaceID); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)

@@ -188,7 +188,11 @@ func (s *Store) UpdatePlan(ctx context.Context, planID, userID, name, currency, 
 	return p, nil
 }
 
-// ArchivePlan hides the plan from live reads.
+// ArchivePlan hides the plan from live reads. Every ACTIVE link that is
+// sourced by the plan OR targets it is paused (version bumped) and its future
+// planned rows cancelled in the same transaction; past-due rows and confirmed
+// history stay. Target-side links matter as much as sourced ones: an active
+// incoming link could otherwise keep confirming money into an archived plan.
 func (s *Store) ArchivePlan(ctx context.Context, planID, userID string) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -207,7 +211,55 @@ func (s *Store) ArchivePlan(ctx context.Context, planID, userID string) error {
 	if tag.RowsAffected() == 0 {
 		return ErrNotFound
 	}
+	if err := pauseLinksTx(ctx, tx, `
+		WITH candidates AS MATERIALIZED (
+			SELECT id
+			  FROM finance_plan_links
+			 WHERE (source_plan_id = $1::uuid OR target_plan_id = $1::uuid)
+			   AND status = 'active'
+			 ORDER BY id
+			   FOR UPDATE
+		)
+		UPDATE finance_plan_links l
+		   SET status = 'paused', version = l.version + 1, updated_at = now()
+		  FROM candidates
+		 WHERE l.id = candidates.id
+		 RETURNING l.id`, planID); err != nil {
+		return err
+	}
 	return tx.Commit(ctx)
+}
+
+// pauseLinksTx pauses the links matched by a RETURNING id UPDATE and cancels
+// their future planned rows. The UPDATE must already bump version, and its
+// candidate CTE takes the row locks in UUID order (MATERIALIZED, so the lock
+// order survives planning): the generator and every pause/unlink/archive path
+// then agree on link → contribution, and two archives can never deadlock on
+// links they share.
+func pauseLinksTx(ctx context.Context, tx pgx.Tx, query string, arg any) error {
+	rows, err := tx.Query(ctx, query, arg)
+	if err != nil {
+		return err
+	}
+	ids := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if err := deleteFuturePlannedTx(ctx, tx, id); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func periodRow(row pgx.Row) (Period, error) {
@@ -298,17 +350,23 @@ func (s *Store) EnsurePeriods(ctx context.Context, planID string, through time.T
 	created := 0
 
 	if plan.ScheduleType == ScheduleFixed {
+		end := plan.StartsOn
+		if plan.EndsOn != nil {
+			end = *plan.EndsOn
+		}
 		if !exists {
-			end := plan.StartsOn
-			if plan.EndsOn != nil {
-				end = *plan.EndsOn
-			}
 			if _, err := tx.Exec(ctx, `
 				INSERT INTO finance_plan_periods (plan_id, starts_on, ends_on)
 				VALUES ($1::uuid, $2, $3)`, planID, plan.StartsOn, end); err != nil {
 				return 0, mapWriteError(err)
 			}
 			created++
+		}
+		if err := backfillContributionTargetPeriodsTx(ctx, tx, planID); err != nil {
+			return 0, err
+		}
+		if err := generateContributionsTx(ctx, tx, planID, end); err != nil {
+			return 0, err
 		}
 		return created, tx.Commit(ctx)
 	}
@@ -351,7 +409,48 @@ func (s *Store) EnsurePeriods(ctx context.Context, planID string, through time.T
 			return 0, err
 		}
 	}
+	// Contributions generated before this plan had periods carry a NULL
+	// target_period_id forever otherwise: the insert below is ON CONFLICT DO
+	// NOTHING. Backfill them now that the target periods exist.
+	if err := backfillContributionTargetPeriodsTx(ctx, tx, planID); err != nil {
+		return 0, err
+	}
+	var lastEnd *time.Time
+	if err := tx.QueryRow(ctx, `
+		SELECT max(ends_on) FROM finance_plan_periods WHERE plan_id = $1::uuid`,
+		planID).Scan(&lastEnd); err != nil {
+		return 0, err
+	}
+	if lastEnd != nil {
+		if err := generateContributionsTx(ctx, tx, planID, *lastEnd); err != nil {
+			return 0, err
+		}
+	}
 	return created, tx.Commit(ctx)
+}
+
+// backfillContributionTargetPeriodsTx assigns target_period_id to any
+// contribution (planned or settled) whose link targets this plan and whose
+// due date now falls inside a period. Rows generated before the target plan
+// was ensured carry NULL and would otherwise undercount the target budget
+// forever.
+func backfillContributionTargetPeriodsTx(ctx context.Context, tx pgx.Tx, planID string) error {
+	_, err := tx.Exec(ctx, `
+		UPDATE finance_contributions c
+		   SET target_period_id = (
+		           SELECT per.id FROM finance_plan_periods per
+		            WHERE per.plan_id = $1::uuid
+		              AND per.starts_on <= c.due_on AND per.ends_on >= c.due_on
+		            ORDER BY per.starts_on DESC LIMIT 1),
+		       updated_at = now()
+		 WHERE c.target_period_id IS NULL
+		   AND EXISTS (SELECT 1 FROM finance_plan_links l
+		                WHERE l.id = c.link_id AND l.target_plan_id = $1::uuid)
+		   AND EXISTS (SELECT 1 FROM finance_plan_periods per
+		                WHERE per.plan_id = $1::uuid
+		                  AND per.starts_on <= c.due_on AND per.ends_on >= c.due_on)`,
+		planID)
+	return err
 }
 
 // copyPreviousBudget copies the immediately preceding period according to
@@ -653,6 +752,23 @@ func (s *Store) GetBudget(ctx context.Context, periodID, userID string) (Budget,
 	if err := rows.Err(); err != nil {
 		return Budget{}, err
 	}
+	if err := s.pool.QueryRow(ctx, `
+		SELECT COALESCE(sum(amount_minor) FILTER (WHERE status IN ('planned','confirmed')), 0)
+		  FROM finance_contributions WHERE source_period_id = $1::uuid`,
+		periodID).Scan(&budget.PlannedSavingsMinor); err != nil {
+		return Budget{}, err
+	}
+	if err := s.pool.QueryRow(ctx, `
+		SELECT COALESCE(sum(amount_minor) FILTER (WHERE status = 'confirmed'), 0),
+		       COALESCE(sum(amount_minor) FILTER (WHERE status IN ('planned','confirmed')), 0)
+		  FROM finance_contributions WHERE target_period_id = $1::uuid`,
+		periodID).Scan(&budget.FundedMinor, &budget.SavingsExpectedMinor); err != nil {
+		return Budget{}, err
+	}
+	// Savings sourced by this period are allocated money: they reserve income
+	// exactly like a budget line, so the unallocated remainder must subtract
+	// them too.
+	budget.Allocated += budget.PlannedSavingsMinor
 	budget.Unallocated = budget.PlannedIncome - budget.Allocated
 	return budget, nil
 }

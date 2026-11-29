@@ -393,6 +393,9 @@ func (s *Service) Tick(ctx context.Context) (int, error) {
 		}
 		total += created
 	}
+	if _, err := s.store.AutoConfirmDue(ctx); err != nil {
+		return total, err
+	}
 	return total, nil
 }
 

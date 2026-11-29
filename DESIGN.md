@@ -604,6 +604,33 @@ replays the existing basket (200). List reads are keyset-paginated and filter by
 plan/period/category/account/text/date; the period slice is a thin wrapper over
 the workspace query. M4 reuses the M3 `PostExpenseEntry` seam.
 
+**M5 savings links/contributions:** `finance_plan_links` is the commitment
+(source plan → target plan or target workspace; amount, cadence, envelope or
+transfer, anonymous, auto-confirm, status/version). `EnsurePeriods` now also
+tops up `finance_contributions` for active sourced links through the last
+ensured period (unique `link_id,due_on`; cadence anchored on `starts_on` and
+capped by `ends_on`). Confirm is a transaction: it claims the planned row,
+checks membership in BOTH workspaces, locks the two asset accounts in UUID
+order, writes the paired `kind=transfer` ledger entries with `contribution_id`
+and moves balances; envelope mode writes no ledger. The target period is
+resolved when it exists (again at confirm). Skip releases the source reserve;
+pause/unlink delete only FUTURE planned rows — past-due unsettled rows stay
+confirmable — and keep confirmed history. The daily tick runs auto-confirm
+after period generation; due rows for `auto_confirm` links are confirmed once,
+and lost source/target access (or an archived source/target plan/workspace)
+pauses the link. Reads add
+`plannedSavingsMinor` (sourced by a period), `fundedMinor` and
+`savingsExpectedMinor` (targeting a period); the workspace overview reports
+current-month workspace-contribution expected vs actual plus per-plan
+funded/expected, including confirmed history from unlinked links. Target
+periods are backfilled when a target plan's periods are ensured. Anonymous
+hides `createdBy` from target-only callers and from the TARGET ledger entry
+(the source ledger keeps the actor); the source view keeps it. Budget
+`allocatedMinor` includes planned+confirmed savings sourced by the period.
+Archiving a source or target plan, or a source/target workspace, pauses
+affected links immediately (incoming target-plan links included); confirm
+refuses to settle a contribution whose target plan is archived.
+
 **Notifications are estate-generic (2026-11-27).** One row per user: a
 plain-text title, a SANITIZED inline-HTML body (sanitized on write, and
 again by the portal on render), a JSONB payload whose `url`, when

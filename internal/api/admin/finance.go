@@ -40,7 +40,7 @@ const (
 	// FinanceRouteCount is the number of routes mountFinance registers. The
 	// composition root logs it; finance_test.go walks the mount and keeps
 	// this number honest.
-	FinanceRouteCount = 47
+	FinanceRouteCount = 55
 )
 
 // financeService is the module surface this package needs. It is an
@@ -99,6 +99,15 @@ type financeService interface {
 	CreateExpense(ctx context.Context, principal finance.Principal, input finance.ExpenseInput) (finance.Expense, bool, error)
 	UpdateExpense(ctx context.Context, principal finance.Principal, expenseID string, patch finance.ExpensePatch, expectedVersion int) (finance.Expense, error)
 	DeleteExpense(ctx context.Context, principal finance.Principal, expenseID string, expectedVersion int) error
+
+	ListLinks(ctx context.Context, principal finance.Principal, planID string) ([]finance.PlanLink, error)
+	CreateLink(ctx context.Context, principal finance.Principal, planID string, input finance.LinkInput) (finance.PlanLink, error)
+	UpdateLink(ctx context.Context, principal finance.Principal, linkID string, patch finance.LinkPatch, expectedVersion int) (finance.PlanLink, error)
+	Unlink(ctx context.Context, principal finance.Principal, linkID string) (finance.PlanLink, error)
+	ListContributions(ctx context.Context, principal finance.Principal, workspaceID, planID, linkID, status, periodID, from, to, role, cursor string, limit int) (finance.ContributionPage, error)
+	ConfirmContribution(ctx context.Context, principal finance.Principal, contributionID string) (finance.Contribution, error)
+	SkipContribution(ctx context.Context, principal finance.Principal, contributionID string) (finance.Contribution, error)
+	WorkspaceOverview(ctx context.Context, principal finance.Principal, workspaceID string) (finance.WorkspaceOverview, error)
 }
 
 // EnableFinance mounts the finance application on the cms plane. A nil
@@ -212,6 +221,24 @@ func (h *Handler) mountFinance(r chi.Router) {
 		Patch("/finance/v1/expenses/{id}", h.financeUpdateExpense)
 	r.With(h.requireScope(scopes.FinanceExpenseWrite)).
 		Delete("/finance/v1/expenses/{id}", h.financeDeleteExpense)
+
+	// M5: savings links and contributions.
+	r.With(h.requireAnyScope(finance.ReadScopes()...)).
+		Get("/finance/v1/plans/{id}/links", h.financeListLinks)
+	r.With(h.requireScope(scopes.FinanceContributionWrite)).
+		Post("/finance/v1/plans/{id}/links", h.financeCreateLink)
+	r.With(h.requireScope(scopes.FinanceContributionWrite)).
+		Patch("/finance/v1/links/{id}", h.financeUpdateLink)
+	r.With(h.requireScope(scopes.FinanceContributionWrite)).
+		Post("/finance/v1/links/{id}/unlink", h.financeUnlink)
+	r.With(h.requireAnyScope(finance.ReadScopes()...)).
+		Get("/finance/v1/workspaces/{id}/contributions", h.financeListContributions)
+	r.With(h.requireScope(scopes.FinanceContributionWrite)).
+		Post("/finance/v1/contributions/{id}/confirm", h.financeConfirmContribution)
+	r.With(h.requireScope(scopes.FinanceContributionWrite)).
+		Post("/finance/v1/contributions/{id}/skip", h.financeSkipContribution)
+	r.With(h.requireAnyScope(finance.ReadScopes()...)).
+		Get("/finance/v1/workspaces/{id}/overview", h.financeWorkspaceOverview)
 }
 
 // financeMeta answers the API root: app, version, default currency. It is
@@ -705,12 +732,15 @@ type financeBudgetLineWire struct {
 }
 
 type financeBudgetWire struct {
-	Period             financePeriodWire       `json:"period"`
-	Lines              []financeBudgetLineWire `json:"lines"`
-	PlannedIncomeMinor int64                   `json:"plannedIncomeMinor"`
-	AllocatedMinor     int64                   `json:"allocatedMinor"`
-	UnallocatedMinor   int64                   `json:"unallocatedMinor"`
-	SpentMinor         int64                   `json:"spentMinor"`
+	Period               financePeriodWire       `json:"period"`
+	Lines                []financeBudgetLineWire `json:"lines"`
+	PlannedIncomeMinor   int64                   `json:"plannedIncomeMinor"`
+	AllocatedMinor       int64                   `json:"allocatedMinor"`
+	UnallocatedMinor     int64                   `json:"unallocatedMinor"`
+	SpentMinor           int64                   `json:"spentMinor"`
+	PlannedSavingsMinor  int64                   `json:"plannedSavingsMinor"`
+	FundedMinor          int64                   `json:"fundedMinor"`
+	SavingsExpectedMinor int64                   `json:"savingsExpectedMinor"`
 }
 
 func planDate(t time.Time) string { return t.Format("2006-01-02") }
@@ -769,6 +799,8 @@ func financeBudgetOut(b finance.Budget) financeBudgetWire {
 		Period: financePeriodOut(b.Period), Lines: lines,
 		PlannedIncomeMinor: b.PlannedIncome, AllocatedMinor: b.Allocated,
 		UnallocatedMinor: b.Unallocated, SpentMinor: b.SpentMinor,
+		PlannedSavingsMinor: b.PlannedSavingsMinor, FundedMinor: b.FundedMinor,
+		SavingsExpectedMinor: b.SavingsExpectedMinor,
 	}
 }
 
@@ -1630,4 +1662,294 @@ func (h *Handler) financeDeleteExpense(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	financeNoContent(w)
+}
+
+// ---- M5 wire shapes ----
+
+type financeLinkWire struct {
+	ID                  string    `json:"id"`
+	Purpose             string    `json:"purpose"`
+	SourcePlanID        string    `json:"sourcePlanId"`
+	SourcePlanName      string    `json:"sourcePlanName"`
+	SourceWorkspaceID   string    `json:"sourceWorkspaceId"`
+	SourceWorkspaceName string    `json:"sourceWorkspaceName"`
+	TargetPlanID        *string   `json:"targetPlanId"`
+	TargetPlanName      *string   `json:"targetPlanName"`
+	TargetWorkspaceID   string    `json:"targetWorkspaceId"`
+	TargetWorkspaceName string    `json:"targetWorkspaceName"`
+	SourceAccountID     *string   `json:"sourceAccountId"`
+	SourceAccountName   *string   `json:"sourceAccountName"`
+	TargetAccountID     *string   `json:"targetAccountId"`
+	TargetAccountName   *string   `json:"targetAccountName"`
+	AmountMinor         int64     `json:"amountMinor"`
+	Currency            string    `json:"currency"`
+	Cadence             string    `json:"cadence"`
+	Mode                string    `json:"mode"`
+	Anonymous           bool      `json:"anonymous"`
+	AutoConfirm         bool      `json:"autoConfirm"`
+	StartsOn            string    `json:"startsOn"`
+	EndsOn              *string   `json:"endsOn"`
+	Status              string    `json:"status"`
+	Version             int       `json:"version"`
+	CreatedAt           time.Time `json:"createdAt"`
+	UpdatedAt           time.Time `json:"updatedAt"`
+}
+
+type financeContributionWire struct {
+	ID                string     `json:"id"`
+	LinkID            string     `json:"linkId"`
+	Purpose           string     `json:"purpose"`
+	SourcePlanID      string     `json:"sourcePlanId"`
+	SourcePlanName    string     `json:"sourcePlanName"`
+	SourceWorkspaceID string     `json:"sourceWorkspaceId"`
+	SourceWorkspace   string     `json:"sourceWorkspaceName"`
+	TargetPlanID      *string    `json:"targetPlanId"`
+	TargetPlanName    *string    `json:"targetPlanName"`
+	TargetWorkspaceID string     `json:"targetWorkspaceId"`
+	TargetWorkspace   string     `json:"targetWorkspaceName"`
+	SourcePeriodID    string     `json:"sourcePeriodId"`
+	TargetPeriodID    *string    `json:"targetPeriodId"`
+	DueOn             string     `json:"dueOn"`
+	AmountMinor       int64      `json:"amountMinor"`
+	Currency          string     `json:"currency"`
+	Status            string     `json:"status"`
+	ConfirmedAt       *time.Time `json:"confirmedAt"`
+	CreatedBy         *string    `json:"createdBy"`
+	Anonymous         bool       `json:"anonymous"`
+	LinkMode          string     `json:"mode"`
+	LinkCadence       string     `json:"cadence"`
+	LinkStatus        string     `json:"linkStatus"`
+}
+
+type financePlanProgressWire struct {
+	PlanID        string `json:"planId"`
+	Name          string `json:"name"`
+	Currency      string `json:"currency"`
+	FundedMinor   int64  `json:"fundedMinor"`
+	ExpectedMinor int64  `json:"expectedMinor"`
+}
+
+type financeOverviewWire struct {
+	WorkspaceID   string                    `json:"workspaceId"`
+	WorkspaceName string                    `json:"workspaceName"`
+	Currency      string                    `json:"currency"`
+	Timezone      string                    `json:"timezone"`
+	Month         string                    `json:"month"`
+	ExpectedMinor int64                     `json:"expectedMinor"`
+	ActualMinor   int64                     `json:"actualMinor"`
+	ActiveLinks   int                       `json:"activeLinks"`
+	Plans         []financePlanProgressWire `json:"plans"`
+}
+
+func financeLinkOut(l finance.PlanLink) financeLinkWire {
+	var ends *string
+	if l.EndsOn != nil {
+		value := planDate(*l.EndsOn)
+		ends = &value
+	}
+	return financeLinkWire{
+		ID: l.ID, Purpose: l.Purpose, SourcePlanID: l.SourcePlanID,
+		SourcePlanName: l.SourcePlanName, SourceWorkspaceID: l.SourceWorkspaceID,
+		SourceWorkspaceName: l.SourceWorkspaceName, TargetPlanID: l.TargetPlanID,
+		TargetPlanName: l.TargetPlanName, TargetWorkspaceID: l.TargetWorkspaceID,
+		TargetWorkspaceName: l.TargetWorkspaceName, SourceAccountID: l.SourceAccountID,
+		SourceAccountName: l.SourceAccountName, TargetAccountID: l.TargetAccountID,
+		TargetAccountName: l.TargetAccountName, AmountMinor: l.AmountMinor,
+		Currency: l.Currency, Cadence: l.Cadence, Mode: l.Mode, Anonymous: l.Anonymous,
+		AutoConfirm: l.AutoConfirm, StartsOn: planDate(l.StartsOn), EndsOn: ends,
+		Status: l.Status, Version: l.Version, CreatedAt: l.CreatedAt, UpdatedAt: l.UpdatedAt,
+	}
+}
+
+func financeContributionOut(c finance.Contribution) financeContributionWire {
+	createdBy := c.CreatedBy
+	if c.Anonymous && !c.SourceAccess {
+		createdBy = nil
+	}
+	return financeContributionWire{
+		ID: c.ID, LinkID: c.LinkID, Purpose: c.Purpose, SourcePlanID: c.SourcePlanID,
+		SourcePlanName: c.SourcePlanName, SourceWorkspaceID: c.SourceWorkspaceID,
+		SourceWorkspace: c.SourceWorkspace, TargetPlanID: c.TargetPlanID,
+		TargetPlanName: c.TargetPlanName, TargetWorkspaceID: c.TargetWorkspaceID,
+		TargetWorkspace: c.TargetWorkspace, SourcePeriodID: c.SourcePeriodID,
+		TargetPeriodID: c.TargetPeriodID, DueOn: planDate(c.DueOn),
+		AmountMinor: c.AmountMinor, Currency: c.Currency, Status: c.Status,
+		ConfirmedAt: c.ConfirmedAt, CreatedBy: createdBy, Anonymous: c.Anonymous,
+		LinkMode: c.LinkMode, LinkCadence: c.LinkCadence, LinkStatus: c.LinkStatus,
+	}
+}
+
+// ---- M5 handlers ----
+
+func (h *Handler) financeListLinks(w http.ResponseWriter, r *http.Request) {
+	principal, ok := financePrincipal(w, r)
+	if !ok {
+		return
+	}
+	links, err := h.finance.ListLinks(r.Context(), principal, chi.URLParam(r, "id"))
+	if err != nil {
+		h.financeFail(w, r, err)
+		return
+	}
+	out := make([]financeLinkWire, len(links))
+	for i, link := range links {
+		out[i] = financeLinkOut(link)
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"links": out})
+}
+
+func (h *Handler) financeCreateLink(w http.ResponseWriter, r *http.Request) {
+	principal, ok := financePrincipal(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		Purpose         string `json:"purpose"`
+		TargetPlanID    string `json:"targetPlanId"`
+		TargetWorkspace string `json:"targetWorkspaceId"`
+		SourceAccountID string `json:"sourceAccountId"`
+		TargetAccountID string `json:"targetAccountId"`
+		AmountMinor     int64  `json:"amountMinor"`
+		Cadence         string `json:"cadence"`
+		Mode            string `json:"mode"`
+		Anonymous       bool   `json:"anonymous"`
+		AutoConfirm     bool   `json:"autoConfirm"`
+		StartsOn        string `json:"startsOn"`
+		EndsOn          string `json:"endsOn"`
+	}
+	if !decodeFinanceBody(w, r, &body) {
+		return
+	}
+	link, err := h.finance.CreateLink(r.Context(), principal, chi.URLParam(r, "id"),
+		finance.LinkInput{Purpose: body.Purpose, TargetPlanID: body.TargetPlanID,
+			TargetWorkspace: body.TargetWorkspace, SourceAccountID: body.SourceAccountID,
+			TargetAccountID: body.TargetAccountID, AmountMinor: body.AmountMinor,
+			Cadence: body.Cadence, Mode: body.Mode, Anonymous: body.Anonymous,
+			AutoConfirm: body.AutoConfirm, StartsOn: body.StartsOn, EndsOn: body.EndsOn})
+	if err != nil {
+		h.financeFail(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusCreated, map[string]any{"link": financeLinkOut(link)})
+}
+
+func (h *Handler) financeUpdateLink(w http.ResponseWriter, r *http.Request) {
+	principal, ok := financePrincipal(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		AmountMinor     *int64  `json:"amountMinor"`
+		Anonymous       *bool   `json:"anonymous"`
+		AutoConfirm     *bool   `json:"autoConfirm"`
+		Status          *string `json:"status"`
+		ExpectedVersion int     `json:"expectedVersion"`
+	}
+	if !decodeFinanceBody(w, r, &body) {
+		return
+	}
+	expected, ok := financeExpectedVersion(w, r, body.ExpectedVersion)
+	if !ok {
+		return
+	}
+	link, err := h.finance.UpdateLink(r.Context(), principal, chi.URLParam(r, "id"),
+		finance.LinkPatch{AmountMinor: body.AmountMinor, Anonymous: body.Anonymous,
+			AutoConfirm: body.AutoConfirm, Status: body.Status}, expected)
+	if err != nil {
+		h.financeFail(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"link": financeLinkOut(link)})
+}
+
+func (h *Handler) financeUnlink(w http.ResponseWriter, r *http.Request) {
+	principal, ok := financePrincipal(w, r)
+	if !ok {
+		return
+	}
+	link, err := h.finance.Unlink(r.Context(), principal, chi.URLParam(r, "id"))
+	if err != nil {
+		h.financeFail(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"link": financeLinkOut(link)})
+}
+
+func (h *Handler) financeListContributions(w http.ResponseWriter, r *http.Request) {
+	principal, ok := financePrincipal(w, r)
+	if !ok {
+		return
+	}
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	page, err := h.finance.ListContributions(r.Context(), principal, chi.URLParam(r, "id"),
+		r.URL.Query().Get("plan"), r.URL.Query().Get("link"),
+		r.URL.Query().Get("status"), r.URL.Query().Get("period"),
+		r.URL.Query().Get("from"), r.URL.Query().Get("to"),
+		r.URL.Query().Get("role"), r.URL.Query().Get("cursor"), limit)
+	if err != nil {
+		h.financeFail(w, r, err)
+		return
+	}
+	out := make([]financeContributionWire, len(page.Contributions))
+	for i, contribution := range page.Contributions {
+		out[i] = financeContributionOut(contribution)
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{
+		"contributions": out, "nextCursor": page.NextCursor,
+	})
+}
+
+func (h *Handler) financeConfirmContribution(w http.ResponseWriter, r *http.Request) {
+	principal, ok := financePrincipal(w, r)
+	if !ok {
+		return
+	}
+	contribution, err := h.finance.ConfirmContribution(r.Context(), principal, chi.URLParam(r, "id"))
+	if err != nil {
+		h.financeFail(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{
+		"contribution": financeContributionOut(contribution),
+	})
+}
+
+func (h *Handler) financeSkipContribution(w http.ResponseWriter, r *http.Request) {
+	principal, ok := financePrincipal(w, r)
+	if !ok {
+		return
+	}
+	contribution, err := h.finance.SkipContribution(r.Context(), principal, chi.URLParam(r, "id"))
+	if err != nil {
+		h.financeFail(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{
+		"contribution": financeContributionOut(contribution),
+	})
+}
+
+func (h *Handler) financeWorkspaceOverview(w http.ResponseWriter, r *http.Request) {
+	principal, ok := financePrincipal(w, r)
+	if !ok {
+		return
+	}
+	overview, err := h.finance.WorkspaceOverview(r.Context(), principal, chi.URLParam(r, "id"))
+	if err != nil {
+		h.financeFail(w, r, err)
+		return
+	}
+	plans := make([]financePlanProgressWire, len(overview.Plans))
+	for i, plan := range overview.Plans {
+		plans[i] = financePlanProgressWire{
+			PlanID: plan.PlanID, Name: plan.Name, Currency: plan.Currency,
+			FundedMinor: plan.FundedMinor, ExpectedMinor: plan.ExpectedMinor,
+		}
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"overview": financeOverviewWire{
+		WorkspaceID: overview.WorkspaceID, WorkspaceName: overview.WorkspaceName,
+		Currency: overview.Currency, Timezone: overview.Timezone, Month: overview.Month,
+		ExpectedMinor: overview.ExpectedMinor, ActualMinor: overview.ActualMinor,
+		ActiveLinks: overview.ActiveLinks, Plans: plans,
+	}})
 }

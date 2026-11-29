@@ -382,6 +382,38 @@ func (f *fakeFinance) DeleteExpense(context.Context, finance.Principal, string, 
 	return f.err
 }
 
+func (f *fakeFinance) ListLinks(context.Context, finance.Principal, string) ([]finance.PlanLink, error) {
+	return nil, f.err
+}
+
+func (f *fakeFinance) CreateLink(context.Context, finance.Principal, string, finance.LinkInput) (finance.PlanLink, error) {
+	return finance.PlanLink{}, f.err
+}
+
+func (f *fakeFinance) UpdateLink(context.Context, finance.Principal, string, finance.LinkPatch, int) (finance.PlanLink, error) {
+	return finance.PlanLink{}, f.err
+}
+
+func (f *fakeFinance) Unlink(context.Context, finance.Principal, string) (finance.PlanLink, error) {
+	return finance.PlanLink{}, f.err
+}
+
+func (f *fakeFinance) ListContributions(context.Context, finance.Principal, string, string, string, string, string, string, string, string, string, int) (finance.ContributionPage, error) {
+	return finance.ContributionPage{}, f.err
+}
+
+func (f *fakeFinance) ConfirmContribution(context.Context, finance.Principal, string) (finance.Contribution, error) {
+	return finance.Contribution{}, f.err
+}
+
+func (f *fakeFinance) SkipContribution(context.Context, finance.Principal, string) (finance.Contribution, error) {
+	return finance.Contribution{}, f.err
+}
+
+func (f *fakeFinance) WorkspaceOverview(context.Context, finance.Principal, string) (finance.WorkspaceOverview, error) {
+	return finance.WorkspaceOverview{}, f.err
+}
+
 // financeScopeRouter mounts the REAL finance group behind a principal
 // injector. The scope gate is applied by mountFinance itself, so these tests
 // fail if the production door is removed or weakened.
@@ -511,6 +543,18 @@ func TestFinanceRouteScopeMatrix(t *testing.T) {
 		{"income with expense.write", "POST", "/admin/finance/v1/workspaces/ws-1/income", "finance:expense.write", `{"accountId":"a-1","amountMinor":100}`, http.StatusCreated},
 		{"transfer with expense.write", "POST", "/admin/finance/v1/workspaces/ws-1/transfers", "finance:expense.write", `{"fromAccountId":"a-1","toAccountId":"a-2","amountMinor":100}`, http.StatusCreated},
 		{"debt with expense.write", "POST", "/admin/finance/v1/workspaces/ws-1/debt-payments", "finance:expense.write", `{"sourceAccountId":"a-1","liabilityAccountId":"a-2","principalMinor":100}`, http.StatusCreated},
+		{"links need a read", "GET", "/admin/finance/v1/plans/p-1/links", "finance:plan.read", "", http.StatusOK},
+		{"create link needs contribution.write", "POST", "/admin/finance/v1/plans/p-1/links", "finance:plan.read", `{"purpose":"plan_funding","targetPlanId":"p-2","amountMinor":100,"cadence":"monthly","mode":"envelope","startsOn":"2027-01-01"}`, http.StatusForbidden},
+		{"create link with contribution.write", "POST", "/admin/finance/v1/plans/p-1/links", "finance:contribution.write", `{"purpose":"plan_funding","targetPlanId":"p-2","amountMinor":100,"cadence":"monthly","mode":"envelope","startsOn":"2027-01-01"}`, http.StatusCreated},
+		{"update link needs contribution.write", "PATCH", "/admin/finance/v1/links/l-1", "finance:read", `{"amountMinor":200,"expectedVersion":1}`, http.StatusForbidden},
+		{"update link with contribution.write", "PATCH", "/admin/finance/v1/links/l-1", "finance:contribution.write", `{"amountMinor":200,"expectedVersion":1}`, http.StatusOK},
+		{"update link without a version", "PATCH", "/admin/finance/v1/links/l-1", "finance:contribution.write", `{"amountMinor":200}`, http.StatusPreconditionRequired},
+		{"unlink with contribution.write", "POST", "/admin/finance/v1/links/l-1/unlink", "finance:contribution.write", "", http.StatusOK},
+		{"contributions need a read", "GET", "/admin/finance/v1/workspaces/ws-1/contributions", "finance:contribution.read", "", http.StatusOK},
+		{"confirm needs contribution.write", "POST", "/admin/finance/v1/contributions/c-1/confirm", "finance:read", "", http.StatusForbidden},
+		{"confirm with contribution.write", "POST", "/admin/finance/v1/contributions/c-1/confirm", "finance:contribution.write", "", http.StatusOK},
+		{"skip with contribution.write", "POST", "/admin/finance/v1/contributions/c-1/skip", "finance:contribution.write", "", http.StatusOK},
+		{"overview needs a read", "GET", "/admin/finance/v1/workspaces/ws-1/overview", "finance:read", "", http.StatusOK},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
