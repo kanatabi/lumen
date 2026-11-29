@@ -1,6 +1,7 @@
 // finance_subitem_edges_integration_test.go — the M9 review's edge coverage:
 // cascade delete, derived amounts, response shape, catalog case reuse, the
-// confirmed free-text rule, historical metadata links, copy re-derivation/
+// free-text rule (no link required even with allocations), historical metadata
+// links, copy re-derivation/
 // idempotency, create/delete and copy contention, and plan targets.
 package api_test
 
@@ -427,7 +428,7 @@ func TestFinanceManualCopyIsIdempotentWithSubItems(t *testing.T) {
 	}
 }
 
-// TestFinanceExpenseSubItemRules covers the confirmed free-text rule, the
+// TestFinanceExpenseSubItemRules covers the free-text-always-legal rule, the
 // description-only PATCH preserving the item link, and real foreign/cross-
 // period catalog IDs.
 func TestFinanceExpenseSubItemRules(t *testing.T) {
@@ -492,22 +493,52 @@ func TestFinanceExpenseSubItemRules(t *testing.T) {
 		t.Fatalf("description PATCH lost the sub-item: %+v", updated.Items)
 	}
 
-	// A free-text item is refused while the category has allocations.
-	if _, _, err := f.svc.CreateExpense(ctx, f.alice, finance.ExpenseInput{
+	// A free-text item stays legal while the category has allocations: an
+	// unplanned expense is the normal case, and it is stored without a link.
+	freeText, _, err := f.svc.CreateExpense(ctx, f.alice, finance.ExpenseInput{
 		PlanID: f.plan.ID, AccountID: f.account.ID, Description: "Free text", OccurredOn: occurred,
 		Items: []finance.ExpenseItemInput{{
 			CategoryID: f.category.ID, Name: "Unallocated", Quantity: 1, UnitPriceMinor: 1,
 		}},
-	}); !errors.Is(err, finance.ErrInvalid) {
-		t.Fatalf("free-text item with allocations = %v, want ErrInvalid", err)
+	})
+	if err != nil {
+		t.Fatalf("free-text item with allocations = %v", err)
 	}
-	// An explicit item patch without the link is refused too.
+	if len(freeText.Items) != 1 || freeText.Items[0].SubItemID != nil ||
+		freeText.Items[0].SubItemName != nil {
+		t.Fatalf("free-text item carried a link: %+v", freeText.Items)
+	}
+	// An explicit item patch may replace the basket with free text too.
 	stripped := []finance.ExpenseItemInput{{
 		CategoryID: f.category.ID, Name: "Unallocated", Quantity: 1, UnitPriceMinor: 100_000,
 	}}
+	strippedExpense, err := f.svc.UpdateExpense(ctx, f.alice, expense.ID,
+		finance.ExpensePatch{Items: &stripped}, updated.Version)
+	if err != nil {
+		t.Fatalf("item PATCH to free text = %v", err)
+	}
+	if len(strippedExpense.Items) != 1 || strippedExpense.Items[0].SubItemID != nil {
+		t.Fatalf("free-text item PATCH kept a link: %+v", strippedExpense.Items)
+	}
+	// A supplied sub-item must still be allocated in this period: a well-formed
+	// UUID that was never allocated is caller input, hence 400/ErrInvalid.
+	unallocated := "99999999-9999-4999-8999-999999999999"
+	if _, _, err := f.svc.CreateExpense(ctx, f.alice, finance.ExpenseInput{
+		PlanID: f.plan.ID, AccountID: f.account.ID, Description: "Unallocated link", OccurredOn: occurred,
+		Items: []finance.ExpenseItemInput{{
+			CategoryID: f.category.ID, SubItemID: unallocated, Name: "Unallocated",
+			Quantity: 1, UnitPriceMinor: 1,
+		}},
+	}); !errors.Is(err, finance.ErrInvalid) {
+		t.Fatalf("unallocated explicit sub-item = %v, want ErrInvalid", err)
+	}
+	unallocatedItems := []finance.ExpenseItemInput{{
+		CategoryID: f.category.ID, SubItemID: unallocated, Name: "Unallocated",
+		Quantity: 1, UnitPriceMinor: 100_000,
+	}}
 	if _, err := f.svc.UpdateExpense(ctx, f.alice, expense.ID,
-		finance.ExpensePatch{Items: &stripped}, updated.Version); !errors.Is(err, finance.ErrInvalid) {
-		t.Fatalf("item PATCH without the allocation = %v, want ErrInvalid", err)
+		finance.ExpensePatch{Items: &unallocatedItems}, strippedExpense.Version); !errors.Is(err, finance.ErrInvalid) {
+		t.Fatalf("item PATCH with an unallocated sub-item = %v, want ErrInvalid", err)
 	}
 
 	// A real catalog row from another category is rejected.
@@ -643,7 +674,7 @@ func TestFinanceExpenseHistoricalSubItemAfterAllocationDelete(t *testing.T) {
 		t.Fatalf("explicit historical link = %v, want ErrInvalid", err)
 	}
 
-	// With the allocation gone, an explicit free-text patch is legal again.
+	// An explicit free-text patch simply drops the link.
 	freeText := []finance.ExpenseItemInput{{
 		CategoryID: f.category.ID, Name: "Fuel", Quantity: 1, UnitPriceMinor: 100_000,
 	}}
@@ -882,10 +913,15 @@ func TestFinanceExpenseHistoricalFreeTextMetadataEdit(t *testing.T) {
 	if _, err := svc.UpdateExpense(ctx, alice, expense.ID, finance.ExpensePatch{Description: &desc}, expense.Version); err != nil {
 		t.Fatalf("metadata edit after allocation add = %v", err)
 	}
-	// Replacing the items is strict: free text is no longer accepted.
-	if _, err := svc.UpdateExpense(ctx, alice, expense.ID, finance.ExpensePatch{
+	// Replacing the items with free text stays legal after the allocation
+	// was added: an unplanned line needs no link.
+	replaced, err := svc.UpdateExpense(ctx, alice, expense.ID, finance.ExpensePatch{
 		Items: &[]finance.ExpenseItemInput{{CategoryID: category.ID, Name: "New free text", Quantity: 1, UnitPriceMinor: 10_000}},
-	}, expense.Version+1); err == nil {
-		t.Fatal("strict item patch accepted free text after allocation add")
+	}, expense.Version+1)
+	if err != nil {
+		t.Fatalf("free-text item patch after allocation add = %v", err)
+	}
+	if len(replaced.Items) != 1 || replaced.Items[0].SubItemID != nil {
+		t.Fatalf("free-text item patch kept a link: %+v", replaced.Items)
 	}
 }

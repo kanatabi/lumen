@@ -636,13 +636,16 @@ plan-level detail-name catalog created from the Budget flow;
 `finance_budget_subitems` is the period allocation. When a category has
 allocations, the parent `finance_budget_lines.amount_minor` is derived as
 their sum in the same transaction (read-only); with no allocations it stays
-editable. A category with period allocations requires a sub-item on every
-new/replaced expense item; with none, free text stays legal. Only the expense
-period's allocations are selectable, and
+editable. Expense items are free text by default: an item without a
+sub-item is always accepted, even when its category has period allocations
+(unplanned spending is the normal case) and is stored with a NULL
+`sub_item_id`. A supplied sub-item must be allocated to that category in that
+period; only the expense period's allocations are selectable, and
 `finance_expense_items.sub_item_id` is nullable for legacy free-text. A
 metadata-only expense PATCH (description, account, date) preserves the item's
 existing link or free-text history even after an allocation was added/deleted;
-explicit item patches and creates re-validate strictly. Deleting a line cascades its
+explicit item patches and creates re-validate supplied links strictly (an
+unallocated id is still rejected). Deleting a line cascades its
 period/category allocations while catalog names stay (archive/rename are
 deferred). Budget copy (automatic/manual) share-locks the source lines present at copy
 start, carries allocations and re-derives every copied line that carries

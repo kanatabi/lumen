@@ -575,11 +575,13 @@ func (s *Store) GetAccountIncludingArchived(ctx context.Context, accountID, user
 		 WHERE a.id = $1::uuid`, accountID, userID))
 }
 
-// validateExpenseSubItemTx enforces the confirmed sub-item rule: an item
-// category with period allocations must carry one; a supplied sub-item must
-// belong to the item category and have a budget allocation in this expense
-// period. The catalog/category joins are deliberately redundant with the
-// explicit predicates: a malformed pair can never validate across categories.
+// validateExpenseSubItemTx enforces the sub-item rule: an empty sub-item is
+// always legal — an expense item stays free text even when its category
+// carries period allocations (unplanned spending is the normal case). A
+// supplied sub-item must belong to the item category and have a budget
+// allocation in this expense period. The catalog/category joins are
+// deliberately redundant with the explicit predicates: a malformed pair can
+// never validate across categories.
 //
 // allowHistorical is set only by a metadata-only update: the item carries its
 // existing link through even when that allocation has since been deleted, so
@@ -587,34 +589,6 @@ func (s *Store) GetAccountIncludingArchived(ctx context.Context, accountID, user
 // reopening the link for new item writes.
 func validateExpenseSubItemTx(ctx context.Context, tx pgx.Tx, planID, periodID, categoryID, subItemID, existingExpenseID string, allowHistorical bool) error {
 	if strings.TrimSpace(subItemID) == "" {
-		var allocated bool
-		if err := tx.QueryRow(ctx, `
-			SELECT EXISTS (
-				SELECT 1 FROM finance_budget_subitems
-				 WHERE period_id = $1::uuid AND category_id = $2::uuid
-			)`, periodID, categoryID).Scan(&allocated); err != nil {
-			return err
-		}
-		if allocated {
-			// Metadata-only edits preserve history: an old free-text item is
-			// allowed to stay free-text even after the category gains
-			// allocations. New/replaced items remain strict.
-			if allowHistorical && existingExpenseID != "" {
-				var historical bool
-				if err := tx.QueryRow(ctx, `
-					SELECT EXISTS (
-						SELECT 1 FROM finance_expense_items
-						 WHERE expense_id = $1::uuid AND category_id = $2::uuid
-						   AND sub_item_id IS NULL
-					)`, existingExpenseID, categoryID).Scan(&historical); err != nil {
-					return err
-				}
-				if historical {
-					return nil
-				}
-			}
-			return fmt.Errorf("%w: item sub-item is required when the category has period allocations", ErrInvalid)
-		}
 		return nil
 	}
 	canonical, err := canonicalUUID(subItemID)

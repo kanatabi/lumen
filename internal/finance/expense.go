@@ -71,7 +71,8 @@ type ExpenseItemInput struct {
 	// AllowHistoricalSubItem is internal: only UpdateExpense's rebuilt-items
 	// path sets it when the patch does not replace the items. It lets a
 	// carried-through link survive after its period allocation was deleted;
-	// explicit item patches and creates stay strict.
+	// explicit item patches and creates stay strict about supplied ids.
+	// (Free-text items need no link at all, here or anywhere.)
 	AllowHistoricalSubItem bool
 }
 
