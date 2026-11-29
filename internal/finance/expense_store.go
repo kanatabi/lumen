@@ -94,6 +94,13 @@ func (s *Store) CreateExpense(ctx context.Context, workspaceID, userID string, i
 		if !ok {
 			return Expense{}, false, fmt.Errorf("%w: item category does not belong to this plan", ErrInvalid)
 		}
+		if err := validateExpenseSubItemTx(ctx, tx, input.PlanID, periodID, item.CategoryID, item.SubItemID, "", false); err != nil {
+			return Expense{}, false, err
+		}
+		if strings.TrimSpace(item.SubItemID) != "" {
+			canonical, _ := canonicalUUID(item.SubItemID)
+			item.SubItemID = canonical
+		}
 		normalized[i] = item
 		normalized[i].Name = name
 		total += amount
@@ -122,12 +129,12 @@ func (s *Store) CreateExpense(ctx context.Context, workspaceID, userID string, i
 	for i, item := range normalized {
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO finance_expense_items
-			       (expense_id, category_id, name, barcode, quantity, unit_price_minor,
-			        amount_minor, sort_order)
-			VALUES ($1::uuid, $2::uuid, $3, NULLIF($4, ''), $5::numeric, $6, $7, $8)`,
+			       (expense_id, category_id, sub_item_id, name, barcode, quantity,
+			        unit_price_minor, amount_minor, sort_order)
+			VALUES ($1::uuid, $2::uuid, $9::uuid, $3, NULLIF($4, ''), $5::numeric, $6, $7, $8)`,
 			expenseID, item.CategoryID, item.Name, item.Barcode,
 			fmt.Sprintf("%.3f", item.Quantity), item.UnitPriceMinor,
-			mustLineTotal(item), i); err != nil {
+			mustLineTotal(item), i, nullableUUID(item.SubItemID)); err != nil {
 			return Expense{}, false, mapWriteError(err)
 		}
 	}
@@ -195,9 +202,10 @@ func (s *Store) expenseItems(ctx context.Context, expenseID string) ([]ExpenseIt
 	rows, err := s.pool.Query(ctx, `
 		SELECT i.id, i.expense_id, i.category_id, i.name, i.barcode,
 		       i.quantity::float8, i.unit_price_minor, i.amount_minor, i.sort_order,
-		       c.name
+		       c.name, i.sub_item_id, si.name
 		  FROM finance_expense_items i
 		  JOIN finance_categories c ON c.id = i.category_id
+		  LEFT JOIN finance_category_items si ON si.id = i.sub_item_id
 		 WHERE i.expense_id = $1::uuid
 		 ORDER BY i.sort_order, i.id`, expenseID)
 	if err != nil {
@@ -209,7 +217,7 @@ func (s *Store) expenseItems(ctx context.Context, expenseID string) ([]ExpenseIt
 		var item ExpenseItem
 		if err := rows.Scan(&item.ID, &item.ExpenseID, &item.CategoryID, &item.Name,
 			&item.Barcode, &item.Quantity, &item.UnitPriceMinor, &item.AmountMinor,
-			&item.SortOrder, &item.CategoryName); err != nil {
+			&item.SortOrder, &item.CategoryName, &item.SubItemID, &item.SubItemName); err != nil {
 			return nil, err
 		}
 		out = append(out, item)
@@ -314,6 +322,17 @@ func (s *Store) UpdateExpense(ctx context.Context, workspaceID, userID, expenseI
 		if !ok {
 			return Expense{}, fmt.Errorf("%w: item category does not belong to this plan", ErrInvalid)
 		}
+		if err := validateExpenseSubItemTx(ctx, tx, current.PlanID, periodID, item.CategoryID,
+			item.SubItemID, expenseID, item.AllowHistoricalSubItem); err != nil {
+			return Expense{}, err
+		}
+		if strings.TrimSpace(item.SubItemID) != "" {
+			canonical, err := canonicalUUID(item.SubItemID)
+			if err != nil {
+				return Expense{}, err
+			}
+			item.SubItemID = canonical
+		}
 		normalized[i] = item
 		normalized[i].Name = name
 		total += amount
@@ -358,11 +377,12 @@ func (s *Store) UpdateExpense(ctx context.Context, workspaceID, userID, expenseI
 	for i, item := range normalized {
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO finance_expense_items
-			       (expense_id, category_id, name, barcode, quantity, unit_price_minor,
-			        amount_minor, sort_order)
-			VALUES ($1::uuid, $2::uuid, $3, NULLIF($4, ''), $5::numeric, $6, $7, $8)`,
+			       (expense_id, category_id, sub_item_id, name, barcode, quantity,
+			        unit_price_minor, amount_minor, sort_order)
+			VALUES ($1::uuid, $2::uuid, $9::uuid, $3, NULLIF($4, ''), $5::numeric, $6, $7, $8)`,
 			expenseID, item.CategoryID, item.Name, item.Barcode,
-			fmt.Sprintf("%.3f", item.Quantity), item.UnitPriceMinor, mustLineTotal(item), i); err != nil {
+			fmt.Sprintf("%.3f", item.Quantity), item.UnitPriceMinor, mustLineTotal(item), i,
+			nullableUUID(item.SubItemID)); err != nil {
 			return Expense{}, mapWriteError(err)
 		}
 	}
@@ -509,9 +529,10 @@ func expenseItemsTx(ctx context.Context, tx pgx.Tx, expenseID string) ([]Expense
 	rows, err := tx.Query(ctx, `
 		SELECT i.id, i.expense_id, i.category_id, i.name, i.barcode,
 		       i.quantity::float8, i.unit_price_minor, i.amount_minor, i.sort_order,
-		       c.name
+		       c.name, i.sub_item_id, si.name
 		  FROM finance_expense_items i
 		  JOIN finance_categories c ON c.id = i.category_id
+		  LEFT JOIN finance_category_items si ON si.id = i.sub_item_id
 		 WHERE i.expense_id = $1::uuid
 		 ORDER BY i.sort_order, i.id`, expenseID)
 	if err != nil {
@@ -523,7 +544,7 @@ func expenseItemsTx(ctx context.Context, tx pgx.Tx, expenseID string) ([]Expense
 		var item ExpenseItem
 		if err := rows.Scan(&item.ID, &item.ExpenseID, &item.CategoryID, &item.Name,
 			&item.Barcode, &item.Quantity, &item.UnitPriceMinor, &item.AmountMinor,
-			&item.SortOrder, &item.CategoryName); err != nil {
+			&item.SortOrder, &item.CategoryName, &item.SubItemID, &item.SubItemName); err != nil {
 			return nil, err
 		}
 		out = append(out, item)
@@ -552,4 +573,84 @@ func (s *Store) GetAccountIncludingArchived(ctx context.Context, accountID, user
 		  FROM finance_accounts a
 		  JOIN finance_workspace_members m ON m.workspace_id = a.workspace_id AND m.user_id = $2::uuid
 		 WHERE a.id = $1::uuid`, accountID, userID))
+}
+
+// validateExpenseSubItemTx enforces the confirmed sub-item rule: an item
+// category with period allocations must carry one; a supplied sub-item must
+// belong to the item category and have a budget allocation in this expense
+// period. The catalog/category joins are deliberately redundant with the
+// explicit predicates: a malformed pair can never validate across categories.
+//
+// allowHistorical is set only by a metadata-only update: the item carries its
+// existing link through even when that allocation has since been deleted, so
+// the historical detail survives a description/account/date edit without
+// reopening the link for new item writes.
+func validateExpenseSubItemTx(ctx context.Context, tx pgx.Tx, planID, periodID, categoryID, subItemID, existingExpenseID string, allowHistorical bool) error {
+	if strings.TrimSpace(subItemID) == "" {
+		var allocated bool
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM finance_budget_subitems
+				 WHERE period_id = $1::uuid AND category_id = $2::uuid
+			)`, periodID, categoryID).Scan(&allocated); err != nil {
+			return err
+		}
+		if allocated {
+			// Metadata-only edits preserve history: an old free-text item is
+			// allowed to stay free-text even after the category gains
+			// allocations. New/replaced items remain strict.
+			if allowHistorical && existingExpenseID != "" {
+				var historical bool
+				if err := tx.QueryRow(ctx, `
+					SELECT EXISTS (
+						SELECT 1 FROM finance_expense_items
+						 WHERE expense_id = $1::uuid AND category_id = $2::uuid
+						   AND sub_item_id IS NULL
+					)`, existingExpenseID, categoryID).Scan(&historical); err != nil {
+					return err
+				}
+				if historical {
+					return nil
+				}
+			}
+			return fmt.Errorf("%w: item sub-item is required when the category has period allocations", ErrInvalid)
+		}
+		return nil
+	}
+	canonical, err := canonicalUUID(subItemID)
+	if err != nil {
+		return fmt.Errorf("%w: item sub-item must be a UUID", ErrInvalid)
+	}
+	var ok bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			  FROM finance_category_items ci
+			  JOIN finance_categories c ON c.id = ci.category_id
+			  JOIN finance_budget_subitems bs
+			    ON bs.category_item_id = ci.id AND bs.period_id = $4::uuid
+			   AND bs.category_id = $2::uuid AND bs.category_id = ci.category_id
+			 WHERE ci.id = $1::uuid AND ci.category_id = $2::uuid
+			   AND c.plan_id = $3::uuid AND ci.archived_at IS NULL
+		)`, canonical, categoryID, planID, periodID).Scan(&ok); err != nil {
+		return err
+	}
+	if ok {
+		return nil
+	}
+	if allowHistorical && existingExpenseID != "" {
+		var historical bool
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM finance_expense_items
+				 WHERE expense_id = $1::uuid AND category_id = $2::uuid
+				   AND sub_item_id = $3::uuid
+			)`, existingExpenseID, categoryID, canonical).Scan(&historical); err != nil {
+			return err
+		}
+		if historical {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: item sub-item is not allocated to this category in this period", ErrInvalid)
 }

@@ -45,6 +45,8 @@ type ExpenseItem struct {
 	AmountMinor    int64
 	SortOrder      int
 	CategoryName   string
+	SubItemID      *string
+	SubItemName    *string
 }
 
 // ExpenseInput is the create wire.
@@ -60,10 +62,17 @@ type ExpenseInput struct {
 // ExpenseItemInput is one basket line on create/update.
 type ExpenseItemInput struct {
 	CategoryID     string
+	SubItemID      string
 	Name           string
 	Barcode        string
 	Quantity       float64
 	UnitPriceMinor int64
+
+	// AllowHistoricalSubItem is internal: only UpdateExpense's rebuilt-items
+	// path sets it when the patch does not replace the items. It lets a
+	// carried-through link survive after its period allocation was deleted;
+	// explicit item patches and creates stay strict.
+	AllowHistoricalSubItem bool
 }
 
 // ExpensePatch is a PATCH's presence. Plan and period are immutable.

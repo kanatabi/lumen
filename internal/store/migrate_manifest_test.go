@@ -247,3 +247,29 @@ func tableDDL(code, table string) string {
 	}
 	return rest[:end]
 }
+
+// TestFinanceSubitemsMigration pins the 0021 CMS-plane extension.
+func TestFinanceSubitemsMigration(t *testing.T) {
+	cms := migrationRoles["0021_finance_subitems.sql"]
+	if !cms.Has(role.PlaneCMS) || cms.Has(role.PlaneAdmin) {
+		t.Fatalf("0021_finance_subitems.sql MUST be cms-only, got %v", cms)
+	}
+	body, err := migrationsFS.ReadFile("migrations/0021_finance_subitems.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	code := sqlCode(string(body))
+	for _, table := range []string{"finance_category_items", "finance_budget_subitems"} {
+		if !strings.Contains(code, "CREATE TABLE "+table+" ") {
+			t.Fatalf("0021 does not create %s", table)
+		}
+	}
+	for _, column := range []string{"sub_item_id", "target_minor", "target_date"} {
+		if !strings.Contains(code, column) {
+			t.Fatalf("0021 does not add %s", column)
+		}
+	}
+	if strings.Contains(code, "REFERENCES users") {
+		t.Fatal("0021 crosses the plane boundary")
+	}
+}

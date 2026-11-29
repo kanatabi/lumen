@@ -253,6 +253,18 @@ func (f *fakeFinance) DeleteBudgetLine(context.Context, finance.Principal, strin
 	return f.err
 }
 
+func (f *fakeFinance) CreateBudgetSubItem(context.Context, finance.Principal, string, string, finance.BudgetSubItemInput) (finance.BudgetSubItem, error) {
+	return finance.BudgetSubItem{}, f.err
+}
+
+func (f *fakeFinance) UpdateBudgetSubItem(context.Context, finance.Principal, string, int64, int) (finance.BudgetSubItem, error) {
+	return finance.BudgetSubItem{}, f.err
+}
+
+func (f *fakeFinance) DeleteBudgetSubItem(context.Context, finance.Principal, string, int) error {
+	return f.err
+}
+
 func (f *fakeFinance) CopyLastPeriod(context.Context, finance.Principal, string) (int, int, error) {
 	return 1, 1, f.err
 }
@@ -543,6 +555,9 @@ func TestFinanceRouteScopeMatrix(t *testing.T) {
 		{"planned income needs budget.write", "PATCH", "/admin/finance/v1/periods/per-1", "finance:plan.write", `{"plannedIncomeMinor":100,"expectedVersion":1}`, http.StatusForbidden},
 		{"create line with budget.write", "POST", "/admin/finance/v1/periods/per-1/budget-lines", "finance:budget.write", `{"kind":"expense","amountMinor":100}`, http.StatusCreated},
 		{"delete line with budget.write", "DELETE", "/admin/finance/v1/budget-lines/bl-1", "finance:budget.write", "", http.StatusNoContent},
+		{"create subitem with budget.write", "POST", "/admin/finance/v1/periods/per-1/budget-lines/bl-1/subitems", "finance:budget.write", `{"name":"Fuel","amountMinor":100}`, http.StatusCreated},
+		{"update subitem with budget.write", "PATCH", "/admin/finance/v1/budget-subitems/si-1", "finance:budget.write", `{"amountMinor":200,"expectedVersion":1}`, http.StatusOK},
+		{"delete subitem with budget.write", "DELETE", "/admin/finance/v1/budget-subitems/si-1", "finance:budget.write", "", http.StatusNoContent},
 		{"accounts need a read", "GET", "/admin/finance/v1/workspaces/ws-1/accounts", "finance:read", "", http.StatusOK},
 		{"account create needs manage", "POST", "/admin/finance/v1/workspaces/ws-1/accounts", "finance:read", `{"name":"Bank","type":"bank"}`, http.StatusForbidden},
 		{"account create with manage", "POST", "/admin/finance/v1/workspaces/ws-1/accounts", "finance:workspace.manage", `{"name":"Bank","type":"bank"}`, http.StatusCreated},

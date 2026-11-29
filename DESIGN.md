@@ -631,6 +631,27 @@ Archiving a source or target plan, or a source/target workspace, pauses
 affected links immediately (incoming target-plan links included); confirm
 refuses to settle a contribution whose target plan is archived.
 
+**M9 category sub-items/targets:** `finance_category_items` is the
+plan-level detail-name catalog created from the Budget flow;
+`finance_budget_subitems` is the period allocation. When a category has
+allocations, the parent `finance_budget_lines.amount_minor` is derived as
+their sum in the same transaction (read-only); with no allocations it stays
+editable. A category with period allocations requires a sub-item on every
+new/replaced expense item; with none, free text stays legal. Only the expense
+period's allocations are selectable, and
+`finance_expense_items.sub_item_id` is nullable for legacy free-text. A
+metadata-only expense PATCH (description, account, date) preserves the item's
+existing link or free-text history even after an allocation was added/deleted;
+explicit item patches and creates re-validate strictly. Deleting a line cascades its
+period/category allocations while catalog names stay (archive/rename are
+deferred). Budget copy (automatic/manual) share-locks the source lines present at copy
+start, carries allocations and re-derives every copied line that carries
+allocations from the TARGET allocations, so a source total edited mid-copy
+never leaks. Plans gain
+optional `target_minor`/`target_date` for funding progress. Migration 0021 is
+cms-only; 0020 is frozen. Categories still belong to settings; sub-items are
+created in Budget.
+
 **M6 analysis:** the read model composes Tech Spec §5.8 without a new table.
 Plan analysis returns the period's accrual (planned income, expense budget,
 spent, remaining, allocated incl. planned savings, unallocated, debt

@@ -50,6 +50,7 @@ var migrationRoles = map[string]role.Planes{
 	"0018_tasks_cms.sql":        role.PlaneCMS,   // the tasks app's CMS bootstrap — same tables, no users FKs (2026-11-29)
 	"0019_finance_scope.sql":    role.PlaneAdmin, // finance scope catalog (2026-11-29); the catalog is admin-owned
 	"0020_finance_cms.sql":      role.PlaneCMS,   // the finance app's CMS schema — no users FKs (2026-11-29)
+	"0021_finance_subitems.sql": role.PlaneCMS,   // finance sub-items/budget allocations/plan targets (2026-11-29)
 }
 
 // MigrationCountForRole is the subset size the CLASSIFICATION implies.

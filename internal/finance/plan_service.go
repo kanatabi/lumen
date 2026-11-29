@@ -21,6 +21,8 @@ type PlanInput struct {
 	StartsOn       string
 	EndsOn         string
 	BudgetCopyMode string
+	TargetMinor    *int64
+	TargetDate     string
 }
 
 // ListPlans returns the workspace's live plans.
@@ -51,7 +53,12 @@ func (s *Service) CreatePlan(ctx context.Context, principal Principal, workspace
 	if err != nil {
 		return Plan{}, err
 	}
-	plan, err := s.store.CreatePlan(ctx, workspaceID, principal.ID, name, schedule, recurrence, start, end, copyMode)
+	targetMinor, targetDate, err := normalizePlanTarget(input.TargetMinor, input.TargetDate)
+	if err != nil {
+		return Plan{}, err
+	}
+	plan, err := s.store.CreatePlan(ctx, workspaceID, principal.ID, name, schedule, recurrence, start, end,
+		copyMode, targetMinor, targetDate)
 	if err != nil {
 		return Plan{}, err
 	}
@@ -127,7 +134,70 @@ func (s *Service) UpdatePlan(ctx context.Context, principal Principal, planID st
 		}
 		copyMode = *patch.BudgetCopyMode
 	}
-	return s.store.UpdatePlan(ctx, planID, principal.ID, name, currency, copyMode, expectedVersion)
+	targetMinor, targetDate := current.TargetMinor, current.TargetDate
+	if patch.TargetMinor != nil || patch.TargetDate != nil {
+		minorInput := targetMinor
+		dateInput := ""
+		if targetDate != nil {
+			dateInput = targetDate.Format("2006-01-02")
+		}
+		if patch.TargetMinor != nil {
+			minorInput = patch.TargetMinor
+		}
+		if patch.TargetDate != nil {
+			dateInput = *patch.TargetDate
+		}
+		targetMinor, targetDate, err = normalizePlanTarget(minorInput, dateInput)
+		if err != nil {
+			return Plan{}, err
+		}
+	}
+	return s.store.UpdatePlan(ctx, planID, principal.ID, name, currency, copyMode,
+		targetMinor, targetDate, expectedVersion)
+}
+
+// BudgetSubItemInput is the budget-flow create wire.
+type BudgetSubItemInput struct {
+	Name        string
+	AmountMinor int64
+	SortOrder   int
+}
+
+func (s *Service) CreateBudgetSubItem(ctx context.Context, principal Principal, periodID, lineID string, input BudgetSubItemInput) (BudgetSubItem, error) {
+	if err := s.storeReady(); err != nil {
+		return BudgetSubItem{}, err
+	}
+	if err := s.requireBudgetWrite(principal); err != nil {
+		return BudgetSubItem{}, err
+	}
+	return s.store.CreateBudgetSubItem(ctx, periodID, lineID, principal.ID,
+		input.Name, input.AmountMinor, input.SortOrder)
+}
+
+func (s *Service) UpdateBudgetSubItem(ctx context.Context, principal Principal, id string, amount int64, expectedVersion int) (BudgetSubItem, error) {
+	if err := s.storeReady(); err != nil {
+		return BudgetSubItem{}, err
+	}
+	if err := s.requireBudgetWrite(principal); err != nil {
+		return BudgetSubItem{}, err
+	}
+	if expectedVersion <= 0 {
+		return BudgetSubItem{}, fmt.Errorf("%w: expectedVersion (or If-Match) is required", ErrInvalid)
+	}
+	return s.store.UpdateBudgetSubItem(ctx, id, principal.ID, amount, expectedVersion)
+}
+
+func (s *Service) DeleteBudgetSubItem(ctx context.Context, principal Principal, id string, expectedVersion int) error {
+	if err := s.storeReady(); err != nil {
+		return err
+	}
+	if err := s.requireBudgetWrite(principal); err != nil {
+		return err
+	}
+	if expectedVersion <= 0 {
+		return fmt.Errorf("%w: expectedVersion (or If-Match) is required", ErrInvalid)
+	}
+	return s.store.DeleteBudgetSubItem(ctx, id, principal.ID, expectedVersion)
 }
 
 // ArchivePlan hides the plan from live reads.
@@ -517,4 +587,23 @@ func validatePlanInput(input PlanInput) (name, schedule, recurrence string, star
 		return
 	}
 	return
+}
+
+func normalizePlanTarget(minor *int64, date string) (*int64, *time.Time, error) {
+	if minor != nil && *minor < 0 {
+		return nil, nil, fmt.Errorf("%w: target amount cannot be negative", ErrInvalid)
+	}
+	value := minor
+	if value != nil && *value == 0 {
+		value = nil
+	}
+	var parsed *time.Time
+	if strings.TrimSpace(date) != "" {
+		d, err := parsePlanDate(date)
+		if err != nil {
+			return nil, nil, err
+		}
+		parsed = &d
+	}
+	return value, parsed, nil
 }

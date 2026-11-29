@@ -40,7 +40,7 @@ const (
 	// FinanceRouteCount is the number of routes mountFinance registers. The
 	// composition root logs it; finance_test.go walks the mount and keeps
 	// this number honest.
-	FinanceRouteCount = 57
+	FinanceRouteCount = 60
 )
 
 // financeService is the module surface this package needs. It is an
@@ -82,6 +82,9 @@ type financeService interface {
 	CreateBudgetLine(ctx context.Context, principal finance.Principal, periodID string, input finance.BudgetLineInput) (finance.BudgetLine, error)
 	UpdateBudgetLine(ctx context.Context, principal finance.Principal, lineID string, amount int64, recurring *bool, expectedVersion int) (finance.BudgetLine, error)
 	DeleteBudgetLine(ctx context.Context, principal finance.Principal, lineID string, expectedVersion int) error
+	CreateBudgetSubItem(ctx context.Context, principal finance.Principal, periodID, lineID string, input finance.BudgetSubItemInput) (finance.BudgetSubItem, error)
+	UpdateBudgetSubItem(ctx context.Context, principal finance.Principal, id string, amount int64, expectedVersion int) (finance.BudgetSubItem, error)
+	DeleteBudgetSubItem(ctx context.Context, principal finance.Principal, id string, expectedVersion int) error
 	CopyLastPeriod(ctx context.Context, principal finance.Principal, periodID string) (int, int, error)
 
 	ListAccounts(ctx context.Context, principal finance.Principal, workspaceID string) ([]finance.Account, error)
@@ -181,6 +184,12 @@ func (h *Handler) mountFinance(r chi.Router) {
 		Patch("/finance/v1/budget-lines/{id}", h.financeUpdateBudgetLine)
 	r.With(h.requireScope(scopes.FinanceBudgetWrite)).
 		Delete("/finance/v1/budget-lines/{id}", h.financeDeleteBudgetLine)
+	r.With(h.requireScope(scopes.FinanceBudgetWrite)).
+		Post("/finance/v1/periods/{id}/budget-lines/{lid}/subitems", h.financeCreateBudgetSubItem)
+	r.With(h.requireScope(scopes.FinanceBudgetWrite)).
+		Patch("/finance/v1/budget-subitems/{id}", h.financeUpdateBudgetSubItem)
+	r.With(h.requireScope(scopes.FinanceBudgetWrite)).
+		Delete("/finance/v1/budget-subitems/{id}", h.financeDeleteBudgetSubItem)
 	r.With(h.requireAnyScope(finance.ReadScopes()...)).
 		Get("/finance/v1/plans/{id}/categories", h.financeListCategories)
 	r.With(h.requireScope(scopes.FinancePlanWrite)).
@@ -704,6 +713,8 @@ type financePlanWire struct {
 	Version         int       `json:"version"`
 	CreatedAt       time.Time `json:"createdAt"`
 	CurrentPeriodID *string   `json:"currentPeriodId"`
+	TargetMinor     *int64    `json:"targetMinor"`
+	TargetDate      *string   `json:"targetDate"`
 }
 
 type financePeriodWire struct {
@@ -728,15 +739,16 @@ type financeCategoryWire struct {
 }
 
 type financeBudgetLineWire struct {
-	ID          string               `json:"id"`
-	PeriodID    string               `json:"periodId"`
-	Kind        string               `json:"kind"`
-	CategoryID  *string              `json:"categoryId"`
-	AccountID   *string              `json:"accountId"`
-	AmountMinor int64                `json:"amountMinor"`
-	Recurring   bool                 `json:"recurring"`
-	Version     int                  `json:"version"`
-	Category    *financeCategoryWire `json:"category,omitempty"`
+	ID          string                     `json:"id"`
+	PeriodID    string                     `json:"periodId"`
+	Kind        string                     `json:"kind"`
+	CategoryID  *string                    `json:"categoryId"`
+	AccountID   *string                    `json:"accountId"`
+	AmountMinor int64                      `json:"amountMinor"`
+	Recurring   bool                       `json:"recurring"`
+	Version     int                        `json:"version"`
+	Category    *financeCategoryWire       `json:"category,omitempty"`
+	SubItems    []financeBudgetSubItemWire `json:"subItems"`
 }
 
 type financeBudgetWire struct {
@@ -749,6 +761,33 @@ type financeBudgetWire struct {
 	PlannedSavingsMinor  int64                   `json:"plannedSavingsMinor"`
 	FundedMinor          int64                   `json:"fundedMinor"`
 	SavingsExpectedMinor int64                   `json:"savingsExpectedMinor"`
+}
+
+type financeBudgetSubItemWire struct {
+	ID             string `json:"id"`
+	PeriodID       string `json:"periodId"`
+	CategoryID     string `json:"categoryId"`
+	CategoryItemID string `json:"categoryItemId"`
+	Name           string `json:"name"`
+	AmountMinor    int64  `json:"amountMinor"`
+	SortOrder      int    `json:"sortOrder"`
+	Version        int    `json:"version"`
+}
+
+func financeBudgetSubItemOut(item finance.BudgetSubItem) financeBudgetSubItemWire {
+	return financeBudgetSubItemWire{
+		ID: item.ID, PeriodID: item.PeriodID, CategoryID: item.CategoryID,
+		CategoryItemID: item.CategoryItemID, Name: item.Name,
+		AmountMinor: item.AmountMinor, SortOrder: item.SortOrder, Version: item.Version,
+	}
+}
+
+func financeDatePtr(value *time.Time) *string {
+	if value == nil {
+		return nil
+	}
+	formatted := planDate(*value)
+	return &formatted
 }
 
 func planDate(t time.Time) string { return t.Format("2006-01-02") }
@@ -769,6 +808,7 @@ func financePlanOut(p finance.Plan) financePlanWire {
 		Recurrence: recurrence, StartsOn: planDate(p.StartsOn), EndsOn: ends,
 		Currency: p.Currency, BudgetCopyMode: p.BudgetCopyMode, Status: p.Status,
 		Version: p.Version, CreatedAt: p.CreatedAt, CurrentPeriodID: p.CurrentPeriodID,
+		TargetMinor: p.TargetMinor, TargetDate: financeDatePtr(p.TargetDate),
 	}
 }
 
@@ -794,6 +834,10 @@ func financeBudgetLineOut(l finance.BudgetLine) financeBudgetLineWire {
 	if l.Category != nil {
 		category := financeCategoryOut(*l.Category)
 		out.Category = &category
+	}
+	out.SubItems = make([]financeBudgetSubItemWire, len(l.SubItems))
+	for i, item := range l.SubItems {
+		out.SubItems[i] = financeBudgetSubItemOut(item)
 	}
 	return out
 }
@@ -845,13 +889,16 @@ func (h *Handler) financeCreatePlan(w http.ResponseWriter, r *http.Request) {
 		StartsOn       string `json:"startsOn"`
 		EndsOn         string `json:"endsOn"`
 		BudgetCopyMode string `json:"budgetCopyMode"`
+		TargetMinor    *int64 `json:"targetMinor"`
+		TargetDate     string `json:"targetDate"`
 	}
 	if !decodeFinanceBody(w, r, &body) {
 		return
 	}
 	plan, err := h.finance.CreatePlan(r.Context(), principal, chi.URLParam(r, "id"),
 		finance.PlanInput{Name: body.Name, ScheduleType: body.ScheduleType, Recurrence: body.Recurrence,
-			StartsOn: body.StartsOn, EndsOn: body.EndsOn, BudgetCopyMode: body.BudgetCopyMode})
+			StartsOn: body.StartsOn, EndsOn: body.EndsOn, BudgetCopyMode: body.BudgetCopyMode,
+			TargetMinor: body.TargetMinor, TargetDate: body.TargetDate})
 	if err != nil {
 		h.financeFail(w, r, err)
 		return
@@ -899,6 +946,8 @@ func (h *Handler) financeUpdatePlan(w http.ResponseWriter, r *http.Request) {
 		Name            *string `json:"name"`
 		Currency        *string `json:"currency"`
 		BudgetCopyMode  *string `json:"budgetCopyMode"`
+		TargetMinor     *int64  `json:"targetMinor"`
+		TargetDate      *string `json:"targetDate"`
 		ExpectedVersion int     `json:"expectedVersion"`
 	}
 	if !decodeFinanceBody(w, r, &body) {
@@ -909,7 +958,9 @@ func (h *Handler) financeUpdatePlan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	plan, err := h.finance.UpdatePlan(r.Context(), principal, chi.URLParam(r, "id"),
-		finance.PlanPatch{Name: body.Name, Currency: body.Currency, BudgetCopyMode: body.BudgetCopyMode}, expected)
+		finance.PlanPatch{Name: body.Name, Currency: body.Currency,
+			BudgetCopyMode: body.BudgetCopyMode, TargetMinor: body.TargetMinor,
+			TargetDate: body.TargetDate}, expected)
 	if err != nil {
 		h.financeFail(w, r, err)
 		return
@@ -1066,6 +1117,71 @@ func (h *Handler) financeDeleteBudgetLine(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if err := h.finance.DeleteBudgetLine(r.Context(), principal, chi.URLParam(r, "id"), expected); err != nil {
+		h.financeFail(w, r, err)
+		return
+	}
+	financeNoContent(w)
+}
+
+func (h *Handler) financeCreateBudgetSubItem(w http.ResponseWriter, r *http.Request) {
+	principal, ok := financePrincipal(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		Name        string `json:"name"`
+		AmountMinor int64  `json:"amountMinor"`
+		SortOrder   int    `json:"sortOrder"`
+	}
+	if !decodeFinanceBody(w, r, &body) {
+		return
+	}
+	item, err := h.finance.CreateBudgetSubItem(r.Context(), principal, chi.URLParam(r, "id"),
+		chi.URLParam(r, "lid"), finance.BudgetSubItemInput{
+			Name: body.Name, AmountMinor: body.AmountMinor, SortOrder: body.SortOrder,
+		})
+	if err != nil {
+		h.financeFail(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusCreated, map[string]any{"subItem": financeBudgetSubItemOut(item)})
+}
+
+func (h *Handler) financeUpdateBudgetSubItem(w http.ResponseWriter, r *http.Request) {
+	principal, ok := financePrincipal(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		AmountMinor     int64 `json:"amountMinor"`
+		ExpectedVersion int   `json:"expectedVersion"`
+	}
+	if !decodeFinanceBody(w, r, &body) {
+		return
+	}
+	expected, ok := financeExpectedVersion(w, r, body.ExpectedVersion)
+	if !ok {
+		return
+	}
+	item, err := h.finance.UpdateBudgetSubItem(r.Context(), principal, chi.URLParam(r, "id"),
+		body.AmountMinor, expected)
+	if err != nil {
+		h.financeFail(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"subItem": financeBudgetSubItemOut(item)})
+}
+
+func (h *Handler) financeDeleteBudgetSubItem(w http.ResponseWriter, r *http.Request) {
+	principal, ok := financePrincipal(w, r)
+	if !ok {
+		return
+	}
+	expected, ok := financeExpectedVersion(w, r, 0)
+	if !ok {
+		return
+	}
+	if err := h.finance.DeleteBudgetSubItem(r.Context(), principal, chi.URLParam(r, "id"), expected); err != nil {
 		h.financeFail(w, r, err)
 		return
 	}
@@ -1474,6 +1590,8 @@ type financeExpenseItemWire struct {
 	AmountMinor    int64   `json:"amountMinor"`
 	SortOrder      int     `json:"sortOrder"`
 	CategoryName   string  `json:"categoryName"`
+	SubItemID      *string `json:"subItemId"`
+	SubItemName    *string `json:"subItemName"`
 }
 
 type financeExpenseWire struct {
@@ -1507,6 +1625,7 @@ func financeExpenseOut(e finance.Expense) financeExpenseWire {
 			Name: item.Name, Barcode: item.Barcode, Quantity: item.Quantity,
 			UnitPriceMinor: item.UnitPriceMinor, AmountMinor: item.AmountMinor,
 			SortOrder: item.SortOrder, CategoryName: item.CategoryName,
+			SubItemID: item.SubItemID, SubItemName: item.SubItemName,
 		}
 	}
 	return financeExpenseWire{
@@ -1523,14 +1642,16 @@ func financeExpenseOut(e finance.Expense) financeExpenseWire {
 func financeExpenseItemsIn(items []financeExpenseItemInput) []finance.ExpenseItemInput {
 	out := make([]finance.ExpenseItemInput, len(items))
 	for i, item := range items {
-		out[i] = finance.ExpenseItemInput{CategoryID: item.CategoryID, Name: item.Name,
-			Barcode: item.Barcode, Quantity: item.Quantity, UnitPriceMinor: item.UnitPriceMinor}
+		out[i] = finance.ExpenseItemInput{CategoryID: item.CategoryID,
+			SubItemID: item.SubItemID, Name: item.Name, Barcode: item.Barcode,
+			Quantity: item.Quantity, UnitPriceMinor: item.UnitPriceMinor}
 	}
 	return out
 }
 
 type financeExpenseItemInput struct {
 	CategoryID     string  `json:"categoryId"`
+	SubItemID      string  `json:"subItemId"`
 	Name           string  `json:"name"`
 	Barcode        string  `json:"barcode"`
 	Quantity       float64 `json:"quantity"`

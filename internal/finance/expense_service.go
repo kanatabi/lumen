@@ -152,17 +152,29 @@ func (s *Service) UpdateExpense(ctx context.Context, principal Principal, expens
 			return Expense{}, err
 		}
 	}
-	items := make([]ExpenseItemInput, len(current.Items))
+	var items []ExpenseItemInput
 	if patch.Items != nil {
-		items = *patch.Items
+		// An explicit items patch replaces the basket and is strict: never
+		// inherit the historical-link allowance from a caller-supplied flag.
+		items = make([]ExpenseItemInput, len(*patch.Items))
+		copy(items, *patch.Items)
+		for i := range items {
+			items[i].AllowHistoricalSubItem = false
+		}
 	} else {
+		items = make([]ExpenseItemInput, len(current.Items))
 		for i, item := range current.Items {
 			barcode := ""
 			if item.Barcode != nil {
 				barcode = *item.Barcode
 			}
-			items[i] = ExpenseItemInput{CategoryID: item.CategoryID, Name: item.Name,
-				Barcode: barcode, Quantity: item.Quantity, UnitPriceMinor: item.UnitPriceMinor}
+			subItemID := ""
+			if item.SubItemID != nil {
+				subItemID = *item.SubItemID
+			}
+			items[i] = ExpenseItemInput{CategoryID: item.CategoryID, SubItemID: subItemID,
+				Name: item.Name, Barcode: barcode, Quantity: item.Quantity,
+				UnitPriceMinor: item.UnitPriceMinor, AllowHistoricalSubItem: true}
 		}
 	}
 	if len(items) == 0 {

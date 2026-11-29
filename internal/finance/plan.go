@@ -23,6 +23,8 @@ type Plan struct {
 	Version         int
 	CreatedAt       time.Time
 	CurrentPeriodID *string
+	TargetMinor     *int64
+	TargetDate      *time.Time
 }
 
 // Period is one budget window. Status (past|current|upcoming) is computed
@@ -62,6 +64,29 @@ type BudgetLine struct {
 	Recurring   bool
 	Version     int
 	Category    *Category
+	SubItems    []BudgetSubItem
+}
+
+// CategorySubItem is a reusable plan-level detail name under a category.
+type CategorySubItem struct {
+	ID         string
+	CategoryID string
+	Name       string
+	SortOrder  int
+	Archived   bool
+}
+
+// BudgetSubItem is one period/category allocation. When present, the parent
+// budget line amount is the sum of these rows.
+type BudgetSubItem struct {
+	ID             string
+	PeriodID       string
+	CategoryID     string
+	CategoryItemID string
+	Name           string
+	AmountMinor    int64
+	SortOrder      int
+	Version        int
 }
 
 // Budget is the period's read model: planned income plus lines and the
@@ -83,6 +108,8 @@ type PlanPatch struct {
 	Name           *string
 	Currency       *string
 	BudgetCopyMode *string
+	TargetMinor    *int64
+	TargetDate     *string
 }
 
 // The plan vocabulary (Tech Spec §3.5).
