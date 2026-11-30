@@ -817,6 +817,17 @@ func (s *Store) GetBudget(ctx context.Context, periodID, userID string) (Budget,
 	if err := rows.Err(); err != nil {
 		return Budget{}, err
 	}
+	// Actual spend is the same measure Analysis uses: expense items in this
+	// period, excluding deleted expenses. GetBudget is the Budget surface's
+	// read model, so it must carry the number rather than leaving it zero.
+	if err := s.pool.QueryRow(ctx, `
+		SELECT COALESCE(sum(i.amount_minor), 0)
+		  FROM finance_expenses e
+		  JOIN finance_expense_items i ON i.expense_id = e.id
+		 WHERE e.period_id = $1::uuid AND e.deleted_at IS NULL`, periodID).
+		Scan(&budget.SpentMinor); err != nil {
+		return Budget{}, err
+	}
 	subitems, err := s.ListBudgetSubItems(ctx, periodID)
 	if err != nil {
 		return Budget{}, err

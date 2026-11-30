@@ -97,7 +97,7 @@ type Budget struct {
 	PlannedIncome        int64
 	Allocated            int64
 	Unallocated          int64
-	SpentMinor           int64 // filled by M4; 0 until expenses land
+	SpentMinor           int64 // actual expense-item spend in this period
 	PlannedSavingsMinor  int64 // planned+confirmed contributions sourced by this period
 	FundedMinor          int64 // confirmed contributions targeting this period
 	SavingsExpectedMinor int64 // planned+confirmed contributions targeting this period

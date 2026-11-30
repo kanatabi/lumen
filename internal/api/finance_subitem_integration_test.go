@@ -136,6 +136,13 @@ func TestFinanceSubItemsAndTargets(t *testing.T) {
 		*expense.Items[0].SubItemName != "Fuel" {
 		t.Fatalf("expense subitem = %+v", expense.Items)
 	}
+	spentBudget, err := svc.GetBudget(ctx, alice, current.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spentBudget.SpentMinor != 100_000 {
+		t.Fatalf("budget spent = %d, want 100000", spentBudget.SpentMinor)
+	}
 	if _, _, err := svc.CreateExpense(ctx, alice, finance.ExpenseInput{
 		PlanID: plan.ID, AccountID: bank.ID, Description: "Wrong subitem",
 		OccurredOn: today.Format("2006-01-02"),
